@@ -3,8 +3,11 @@ use crate::ngff::{Volume, MAX_CHANNELS};
 use eframe::egui_wgpu::{self, wgpu};
 use std::sync::Arc;
 
-/// One uniform block per viewport, addressed with a dynamic offset.
-const SLOTS: u64 = 4;
+/// One uniform block per viewport, addressed with a dynamic offset: four viewports
+/// (three slices and the volume) for each of up to `TILES` images on screen.
+pub const VIEWS: u64 = 4;
+pub const TILES: u64 = 16;
+const SLOTS: u64 = VIEWS * TILES;
 const STRIDE: u64 = 1024;
 
 #[repr(C)]
@@ -46,13 +49,20 @@ struct Slot {
     gen: u64,
 }
 
+/// The two volumes bound while drawing one image, and the bind group that names them.
+#[derive(Default)]
+struct Bound {
+    base: Option<Slot>,
+    detail: Option<Slot>,
+    bind: Option<wgpu::BindGroup>,
+}
+
 pub struct Resources {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     uni: wgpu::Buffer,
-    base: Option<Slot>,
-    detail: Option<Slot>,
-    bind: Option<wgpu::BindGroup>,
+    /// Textures per open image, keyed by document id.
+    docs: std::collections::HashMap<u64, Bound>,
 }
 
 fn upload(device: &wgpu::Device, queue: &wgpu::Queue, v: &Volume, gen: u64) -> Slot {
@@ -153,24 +163,32 @@ impl Resources {
             pipeline,
             layout,
             uni,
-            base: None,
-            detail: None,
-            bind: None,
+            docs: Default::default(),
         }
     }
 
-    fn rebind(&mut self, device: &wgpu::Device) {
-        let (Some(base), Some(detail)) = (&self.base, &self.detail) else {
+    /// Forgets the textures of images that are no longer open.
+    pub fn retain(&mut self, alive: &[u64]) {
+        self.docs.retain(|id, _| alive.contains(id));
+    }
+
+    fn rebind(&mut self, id: u64, device: &wgpu::Device) {
+        let layout = &self.layout;
+        let uni = &self.uni;
+        let Some(d) = self.docs.get_mut(&id) else {
             return;
         };
-        self.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
+        let (Some(base), Some(detail)) = (&d.base, &d.detail) else {
+            return;
+        };
+        d.bind = Some(device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: None,
-            layout: &self.layout,
+            layout,
             entries: &[
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: wgpu::BindingResource::Buffer(wgpu::BufferBinding {
-                        buffer: &self.uni,
+                        buffer: uni,
                         offset: 0,
                         size: wgpu::BufferSize::new(std::mem::size_of::<Uni>() as u64),
                     }),
@@ -189,6 +207,8 @@ impl Resources {
 }
 
 pub struct Draw {
+    /// Which image this viewport belongs to, and which uniform slot it uses.
+    pub doc: u64,
     pub slot: u64,
     pub uni: Uni,
     /// `(generation, volume)` for the whole-image and the detail texture. The
@@ -210,29 +230,30 @@ impl egui_wgpu::CallbackTrait for Draw {
             return vec![];
         };
         let mut dirty = false;
+        let d = r.docs.entry(self.doc).or_default();
         for (want, is_base) in [(&self.base, true), (&self.detail, false)] {
             let Some((gen, v)) = want else { continue };
-            let slot = if is_base { &r.base } else { &r.detail };
+            let slot = if is_base { &d.base } else { &d.detail };
             if slot.as_ref().is_some_and(|s| s.gen == *gen) {
                 continue;
             }
             let s = upload(device, queue, v, *gen);
             if is_base {
-                r.base = Some(s);
+                d.base = Some(s);
             } else {
-                r.detail = Some(s);
+                d.detail = Some(s);
             }
             dirty = true;
         }
         // the detail binding must always exist; point it at the base until one loads
-        if r.detail.is_none() && r.base.is_some() {
+        if d.detail.is_none() && d.base.is_some() {
             if let Some((gen, v)) = &self.base {
-                r.detail = Some(upload(device, queue, v, u64::MAX - *gen));
+                d.detail = Some(upload(device, queue, v, u64::MAX - *gen));
                 dirty = true;
             }
         }
-        if dirty || r.bind.is_none() {
-            r.rebind(device);
+        if dirty || d.bind.is_none() {
+            r.rebind(self.doc, device);
         }
         queue.write_buffer(&r.uni, self.slot * STRIDE, bytemuck::bytes_of(&self.uni));
         vec![]
@@ -247,7 +268,9 @@ impl egui_wgpu::CallbackTrait for Draw {
         let Some(r) = res.get::<Resources>() else {
             return;
         };
-        let Some(bind) = &r.bind else { return };
+        let Some(bind) = r.docs.get(&self.doc).and_then(|d| d.bind.as_ref()) else {
+            return;
+        };
         rp.set_pipeline(&r.pipeline);
         rp.set_bind_group(0, bind, &[(self.slot * STRIDE) as u32]);
         rp.draw(0..3, 0..1);

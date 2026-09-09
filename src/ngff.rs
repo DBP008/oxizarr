@@ -146,11 +146,6 @@ pub struct Cache {
 }
 
 impl Cache {
-    pub fn clear(&mut self) {
-        self.map.clear();
-        self.bytes = 0;
-    }
-
     // ponytail: drop everything once over budget. An LRU only pays off if this thrashes.
     fn insert(&mut self, key: String, v: Arc<Vec<u8>>) {
         if self.bytes > 96 << 20 {
@@ -427,6 +422,8 @@ pub async fn load_roi(
             .collect();
     }
 
+    // the cache is shared between open images, so keys carry the store they came from
+    let ck = store.name();
     let total = chunk_ids.len().max(1);
     let mut done = 0;
     // 16 requests in flight: a z-stack is hundreds of chunks, and one round trip each
@@ -436,11 +433,12 @@ pub async fn load_roi(
         done += batch.len();
         let fetched = futures_util::future::join_all(batch.iter().map(|ci| {
             let key = format!("{pre}/{}", a.key(ci));
-            let hit = cache.lock().unwrap().map.get(&key).cloned();
+            let ck = format!("{ck}#{key}");
+            let hit = cache.lock().unwrap().map.get(&ck).cloned();
             async move {
                 match hit {
-                    Some(v) => Some((key, v, false)),
-                    None => store.get(&key).await.map(|b| (key, Arc::new(b), true)),
+                    Some(v) => Some((ck, v, false)),
+                    None => store.get(&key).await.map(|b| (ck, Arc::new(b), true)),
                 }
             }
         }))

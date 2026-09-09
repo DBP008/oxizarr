@@ -8,6 +8,10 @@ either way. It also builds as a normal desktop app.
 
 ## What it does
 
+* **Several images at once**: a top bar lists everything you have open, each with a
+  show/hide toggle. Visible images tile the window — one fills it, two split it along
+  whichever axis leaves the panes squarest, and the dividers drag. Click a pane and the
+  sidebar switches to that image's controls.
 * **2D**, **orthoslice** (XY / XZ / YZ, draggable crosshair) and **full 3D** (maximum-intensity ray-march) modes
 * **Streaming multiscale**: the coarsest level is loaded as an always-present overview, and the
   region you are looking at is refetched at the finest level that fits, swapping in as you pan and
@@ -22,6 +26,14 @@ either way. It also builds as a normal desktop app.
   blosc (zstd/lz4/zlib, byte- and bit-shuffle), gzip, zstd, zlib, raw
 * OME-NGFF `multiscales` (with resolution levels and physical voxel size) and `omero` channel metadata
 * Reports the graphics backend and browser capabilities in the sidebar
+
+## Layout of the app
+
+The top bar toggles the sidebar and each image's pane, and holds the scale-bar switch and
+the screenshot button. The sidebar has the setup form (store URL, mode) and the list of
+open images at the top, and below it the controls for whichever image is active: its
+resolution, z and t, gamma, and per-channel colour and contrast. Every image keeps its own
+mode, camera, crosshair, timepoint and channel settings.
 
 ## Run it
 

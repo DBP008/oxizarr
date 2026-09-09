@@ -1,5 +1,5 @@
 use crate::ngff::{self, Cache, Channel, Cmap, Image, Roi, Source, Volume};
-use crate::render::{Draw, Resources, Uni};
+use crate::render::{Draw, Resources, Uni, TILES, VIEWS};
 use crate::store::{spawn, Store};
 use eframe::egui_wgpu;
 use egui::{Color32, RichText, Vec2};
@@ -16,11 +16,11 @@ pub enum Mode {
 
 enum Msg {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    Store(Store),
-    Sources(Box<Result<Vec<Source>, String>>),
-    Image(Box<Result<Image, String>>),
-    Base(Box<Result<Volume, String>>),
-    Detail(Box<Result<Volume, String>>),
+    Open(Store),
+    Sources(u64, Box<Result<Vec<Source>, String>>),
+    Image(u64, Box<Result<Image, String>>),
+    Base(u64, Box<Result<Volume, String>>),
+    Detail(u64, Box<Result<Volume, String>>),
 }
 
 /// Pan/zoom for one slice view. Centre is in normalised plane coords.
@@ -54,20 +54,25 @@ enum Drag {
     Cross,
 }
 
-pub struct App {
-    tx: Sender<Msg>,
-    rx: Receiver<Msg>,
-    progress: Arc<AtomicU32>,
-    cache: Arc<Mutex<Cache>>,
+// =========================================================================
+// One open image: its data, its view state, and its slice of the renderer.
+// =========================================================================
 
-    store: Option<Store>,
+struct Doc {
+    id: u64,
+    title: String,
+    tx: Sender<Msg>,
+    cache: Arc<Mutex<Cache>>,
+    max_3d: usize,
+    progress: Arc<AtomicU32>,
+
+    store: Store,
     sources: Vec<Source>,
     source: usize,
     img: Option<Image>,
 
     base: Option<Arc<Volume>>,
     detail: Option<Arc<Volume>>,
-    gen: u64,
     base_gen: u64,
     detail_gen: u64,
     busy_base: bool,
@@ -79,7 +84,7 @@ pub struct App {
     norm: Option<Vec<(f32, f32)>>,
 
     status: String,
-    url: String,
+    visible: bool,
     base_level: usize,
     t: usize,
     playing: bool,
@@ -92,106 +97,73 @@ pub struct App {
     cam: (f32, f32, f32), // yaw, pitch, distance
     gamma: f32,
     steps: i32,
-    scalebar: bool,
-    shooting: bool,
-    backend: String,
-    max_3d: usize,
+    /// First uniform slot this image's viewports write to; set when tiling.
+    slot_base: u64,
+    /// True until the first image loads, when the mode is still up for grabs.
+    fresh: bool,
 }
 
-impl App {
-    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut backend = "no wgpu render state".to_string();
-        let mut max_3d = 256;
-        if let Some(rs) = cc.wgpu_render_state.as_ref() {
-            max_3d = rs.device.limits().max_texture_dimension_3d as usize;
-            let info = rs.adapter.get_info();
-            backend = format!("{:?} · {}", info.backend, info.name);
-            rs.renderer
-                .write()
-                .callback_resources
-                .insert(Resources::new(&rs.device, rs.target_format));
-        }
-        cc.egui_ctx.set_theme(egui::Theme::Dark);
-        style(&cc.egui_ctx);
-        let (tx, rx) = channel();
-        #[allow(unused_mut)]
-        let mut app = App {
+impl Doc {
+    fn new(id: u64, store: Store, mode: Mode, tx: Sender<Msg>, app: &App) -> Doc {
+        let title = store
+            .name()
+            .trim_end_matches('/')
+            .rsplit('/')
+            .next()
+            .unwrap_or("image")
+            .to_string();
+        Doc {
+            id,
+            title,
             tx,
-            rx,
+            cache: app.cache.clone(),
+            max_3d: app.max_3d,
             progress: Arc::new(AtomicU32::new(0)),
-            cache: Arc::new(Mutex::new(Cache::default())),
-            store: None,
+            store,
             sources: vec![],
             source: 0,
             img: None,
             base: None,
             detail: None,
-            gen: 0,
             base_gen: 0,
             detail_gen: 0,
-            busy_base: false,
+            busy_base: true,
             busy_detail: false,
             pending: None,
             last_want: None,
             due: 0.0,
             norm: None,
-            status: "Open a dataset to start.".into(),
-            url: "https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001240.zarr".into(),
+            status: "reading…".into(),
+            visible: true,
             base_level: 0,
             t: 0,
             playing: false,
-            mode: Mode::Two,
-            cross: [0.5, 0.5, 0.5],
+            mode,
+            cross: [0.5; 3],
             views: [View::default(); 3],
             placed: [Placed::default(); 3],
             drag: Drag::None,
             cam: (0.7, 0.4, 2.5),
             gamma: 1.0,
             steps: 192,
-            scalebar: true,
-            shooting: false,
-            backend,
-            max_3d,
-        };
-        // deep link: index.html#<store url> opens that dataset straight away
-        #[cfg(target_arch = "wasm32")]
-        if let Some(h) = web_sys::window().and_then(|w| w.location().hash().ok()) {
-            let h = h.trim_start_matches('#');
-            if !h.is_empty() {
-                app.url = h.to_string();
-                app.open(
-                    Store::Http(h.trim_end_matches('/').to_string()),
-                    &cc.egui_ctx,
-                );
-            }
+            slot_base: 0,
+            fresh: true,
         }
-        app
     }
 
     // ---- loading ---------------------------------------------------------
 
-    fn open(&mut self, store: Store, ctx: &egui::Context) {
-        self.status = format!("Reading {}…", store.name());
-        self.store = Some(store.clone());
-        self.img = None;
-        self.base = None;
-        self.detail = None;
-        self.norm = None;
-        self.sources = vec![];
-        self.source = 0;
-        self.cache.lock().unwrap().clear();
-        self.busy_base = true;
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+    fn discover(&self, ctx: &egui::Context) {
+        let (store, tx, ctx, id) = (self.store.clone(), self.tx.clone(), ctx.clone(), self.id);
         spawn(async move {
             let r = ngff::discover(&store).await;
-            let _ = tx.send(Msg::Sources(Box::new(r)));
+            let _ = tx.send(Msg::Sources(id, Box::new(r)));
             ctx.request_repaint();
         });
     }
 
     fn open_source(&mut self, ctx: &egui::Context) {
-        let (Some(store), Some(src)) = (self.store.clone(), self.sources.get(self.source).cloned())
-        else {
+        let Some(src) = self.sources.get(self.source).cloned() else {
             return;
         };
         self.img = None;
@@ -199,10 +171,10 @@ impl App {
         self.detail = None;
         self.norm = None;
         self.busy_base = true;
-        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        let (store, tx, ctx, id) = (self.store.clone(), self.tx.clone(), ctx.clone(), self.id);
         spawn(async move {
             let r = ngff::load_image(&store, &src.path).await;
-            let _ = tx.send(Msg::Image(Box::new(r)));
+            let _ = tx.send(Msg::Image(id, Box::new(r)));
             ctx.request_repaint();
         });
     }
@@ -215,9 +187,7 @@ impl App {
     }
 
     fn request(&mut self, roi: Roi, detail: bool, ctx: &egui::Context) {
-        let (Some(store), Some(img)) = (self.store.clone(), self.img.clone()) else {
-            return;
-        };
+        let Some(img) = self.img.clone() else { return };
         if detail {
             self.busy_detail = true;
             self.pending = Some(roi);
@@ -225,17 +195,17 @@ impl App {
             self.busy_base = true;
         }
         self.progress.store(0, Ordering::Relaxed);
-        let (tx, ctx2, p) = (self.tx.clone(), ctx.clone(), self.progress.clone());
-        let (cache, norm) = (self.cache.clone(), self.norm.clone());
+        let (store, tx, ctx, id) = (self.store.clone(), self.tx.clone(), ctx.clone(), self.id);
+        let (cache, norm, p) = (self.cache.clone(), self.norm.clone(), self.progress.clone());
         spawn(async move {
             let r = ngff::load_roi(&store, &img, roi, norm.as_deref(), &cache, &p).await;
             let m = if detail {
-                Msg::Detail(Box::new(r))
+                Msg::Detail(id, Box::new(r))
             } else {
-                Msg::Base(Box::new(r))
+                Msg::Base(id, Box::new(r))
             };
             let _ = tx.send(m);
-            ctx2.request_repaint();
+            ctx.request_repaint();
         });
     }
 
@@ -252,110 +222,68 @@ impl App {
         self.request(roi, false, ctx);
     }
 
-    fn poll(&mut self, ctx: &egui::Context) {
-        while let Ok(m) = self.rx.try_recv() {
-            match m {
-                Msg::Store(s) => self.open(s, ctx),
-                Msg::Sources(r) => match *r {
-                    Ok(list) => {
-                        self.sources = list;
-                        self.open_source(ctx);
-                    }
-                    Err(e) => {
-                        self.busy_base = false;
-                        self.status = format!("Error: {e}");
-                    }
-                },
-                Msg::Image(r) => match *r {
-                    Ok(img) => {
-                        let v = img.voxel(0);
-                        self.status = format!(
-                            "{} · {} level(s) · axes {} · voxel {:.3}×{:.3}×{:.3} {}",
-                            if img.name.is_empty() {
-                                "image"
-                            } else {
-                                &img.name
-                            },
-                            img.levels.len(),
-                            img.axes.join(""),
-                            v[2],
-                            v[1],
-                            v[0],
-                            unit(&img.unit()),
-                        );
-                        // the coarsest level is the whole-image context texture
-                        self.base_level = img.levels.len() - 1;
-                        let nc = img.channels.len().max(1);
-                        if !self.fits(img.dims(self.base_level), nc) {
-                            self.busy_base = false;
-                            self.status = format!(
-                                "{} — coarsest level is too big for this GPU.",
-                                self.status
-                            );
-                            self.img = Some(img);
-                            continue;
-                        }
-                        self.t = 0;
-                        self.views = [View::default(); 3];
-                        self.cross = [0.5; 3];
-                        self.mode = if img.len_of(0, "z") > 1 {
-                            Mode::Ortho
-                        } else {
-                            Mode::Two
-                        };
-                        self.img = Some(img);
-                        self.load_base(ctx);
-                    }
-                    Err(e) => {
-                        self.busy_base = false;
-                        self.status = format!("Error: {e}");
-                    }
-                },
-                Msg::Base(r) => {
-                    self.busy_base = false;
-                    match *r {
-                        Ok(v) => {
-                            if self.norm.is_none() {
-                                self.norm = Some(v.range.clone());
-                                if let Some(img) = self.img.as_mut() {
-                                    for (c, r) in img.channels.iter_mut().zip(&v.range) {
-                                        c.dmin = r.0;
-                                        c.dmax = r.1;
-                                        c.lo = c.lo.clamp(r.0, r.1);
-                                        c.hi = c.hi.clamp(r.0, r.1);
-                                        if c.hi <= c.lo {
-                                            (c.lo, c.hi) = *r;
-                                        }
-                                    }
-                                }
-                            }
-                            self.gen += 1;
-                            self.base_gen = self.gen;
-                            self.base = Some(Arc::new(v));
-                        }
-                        Err(e) => self.status = format!("Error: {e}"),
-                    }
-                }
-                Msg::Detail(r) => {
-                    self.busy_detail = false;
-                    self.pending = None;
-                    match *r {
-                        Ok(v) => {
-                            self.gen += 1;
-                            self.detail_gen = self.gen;
-                            self.detail = Some(Arc::new(v));
-                        }
-                        Err(e) => self.status = format!("Error: {e}"),
+    fn on_image(&mut self, img: Image, ctx: &egui::Context) {
+        let v = img.voxel(0);
+        self.status = format!(
+            "{} level(s) · axes {} · voxel {:.3}×{:.3}×{:.3} {}",
+            img.levels.len(),
+            img.axes.join(""),
+            v[2],
+            v[1],
+            v[0],
+            unit(&img.unit()),
+        );
+        if !img.name.is_empty() {
+            self.title = img.name.clone();
+        }
+        // the coarsest level is the whole-image context texture
+        self.base_level = img.levels.len() - 1;
+        let nc = img.channels.len().max(1);
+        if !self.fits(img.dims(self.base_level), nc) {
+            self.busy_base = false;
+            self.status = "coarsest level is too big for this GPU".into();
+            self.img = Some(img);
+            return;
+        }
+        self.t = 0;
+        self.views = [View::default(); 3];
+        self.cross = [0.5; 3];
+        // a flat image has nothing to orthoslice, and a stack is worth slicing
+        if self.fresh {
+            self.fresh = false;
+            self.mode = match (img.len_of(0, "z") > 1, self.mode) {
+                (false, Mode::Ortho) => Mode::Two,
+                (true, Mode::Two) => Mode::Ortho,
+                (_, m) => m,
+            };
+        }
+        self.img = Some(img);
+        self.load_base(ctx);
+    }
+
+    fn on_base(&mut self, v: Volume, gen: u64) {
+        if self.norm.is_none() {
+            self.norm = Some(v.range.clone());
+            if let Some(img) = self.img.as_mut() {
+                for (c, r) in img.channels.iter_mut().zip(&v.range) {
+                    c.dmin = r.0;
+                    c.dmax = r.1;
+                    c.lo = c.lo.clamp(r.0, r.1);
+                    c.hi = c.hi.clamp(r.0, r.1);
+                    if c.hi <= c.lo {
+                        (c.lo, c.hi) = *r;
                     }
                 }
             }
         }
+        self.base_gen = gen;
+        self.base = Some(Arc::new(v));
     }
 
     // ---- streaming -------------------------------------------------------
 
     /// Normalised interval of the image each axis needs, given the live viewports.
-    fn visible(&self) -> [[f32; 2]; 3] {
+    fn visible_box(&self) -> [[f32; 2]; 3] {
         let mut r = [[1.0f32, 0.0f32]; 3];
         let mut add = |ax: usize, a: f32, b: f32| {
             r[ax][0] = r[ax][0].min(a);
@@ -374,15 +302,10 @@ impl App {
             if !p.live {
                 continue;
             }
-            let (h, v) = match a {
-                0 => (0, 1),
-                1 => (0, 2),
-                _ => (1, 2),
-            };
+            let (h, v) = in_plane(a);
             add(h, p.off[0], p.off[0] + p.scale[0]);
             add(v, p.off[1], p.off[1] + p.scale[1]);
-            let n = [2, 1, 0][a]; // slice normal in x/y/z terms
-            add(n, self.cross[a], self.cross[a]);
+            add([2, 1, 0][a], self.cross[a], self.cross[a]); // the slice normal
         }
         for a in 0..3 {
             if r[a][0] > r[a][1] {
@@ -398,7 +321,7 @@ impl App {
     fn desired(&self) -> Option<Roi> {
         let img = self.img.as_ref()?;
         let nc = img.channels.len().max(1);
-        let vis = self.visible();
+        let vis = self.visible_box();
         // finest level still at or below one texel per screen pixel
         let upp = (0..3)
             .filter(|a| self.placed[*a].live)
@@ -444,7 +367,7 @@ impl App {
 
     /// Kicks off a detail load when the view has settled on a new region.
     fn stream(&mut self, ctx: &egui::Context) {
-        if self.busy_base || self.img.is_none() || self.base.is_none() {
+        if self.busy_base || self.base.is_none() {
             return;
         }
         let Some(want) = self.desired() else { return };
@@ -454,8 +377,7 @@ impl App {
             self.last_want = Some(want);
             return;
         }
-        let have = self.detail.as_ref().map(|v| v.roi);
-        if have == Some(want) || self.pending == Some(want) {
+        if self.detail.as_ref().map(|v| v.roi) == Some(want) || self.pending == Some(want) {
             return;
         }
         let now = ctx.input(|i| i.time);
@@ -473,7 +395,7 @@ impl App {
 
     // ---- drawing ---------------------------------------------------------
 
-    fn base_uni(&self) -> Uni {
+    fn uni(&self) -> Uni {
         let mut u = Uni {
             base: [1.0, 1.0, 1.0, self.gamma],
             ..Default::default()
@@ -504,11 +426,21 @@ impl App {
         u
     }
 
+    fn callback(&self, view: u64, uni: Uni) -> Draw {
+        Draw {
+            doc: self.id,
+            slot: self.slot_base + view,
+            uni,
+            base: self.base.clone().map(|v| (self.base_gen, v)),
+            detail: self.detail.clone().map(|v| (self.detail_gen, v)),
+        }
+    }
+
     /// One slice viewport. `axis`: 0 = z-normal (xy), 1 = y-normal (xz), 2 = x-normal (yz).
-    fn slice(&mut self, ui: &mut egui::Ui, axis: usize, size: Vec2) {
+    fn slice(&mut self, ui: &mut egui::Ui, axis: usize, size: Vec2, scalebar: bool) -> bool {
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         if self.base.is_none() || rect.width() < 2.0 || rect.height() < 2.0 {
-            return;
+            return false;
         }
         let img = self.img.as_ref().unwrap();
         let e = img.extent(0);
@@ -530,10 +462,8 @@ impl App {
                         (p.y - rect.top()) / rh - 0.5,
                     ];
                     let k = 1.0 - old / new;
-                    let sc0 = [
-                        rw * (w / rw).max(h / rh) / old / w,
-                        rh * (w / rw).max(h / rh) / old / h,
-                    ];
+                    let fit = (w / rw).max(h / rh);
+                    let sc0 = [rw * fit / old / w, rh * fit / old / h];
                     let v = &mut self.views[axis];
                     v.c[0] += f[0] * sc0[0] * k;
                     v.c[1] += f[1] * sc0[1] * k;
@@ -552,11 +482,7 @@ impl App {
         // units-per-pixel that fits the plane, then the zoom on top
         let upp = (w / rw).max(h / rh) / self.views[axis].zoom;
         let scale = [rw * upp / w.max(1e-6), rh * upp / h.max(1e-6)];
-        let (ha, va) = match axis {
-            0 => (2, 1),
-            1 => (2, 0),
-            _ => (1, 0),
-        };
+        let (ha, va) = in_plane(axis);
 
         let plane = |p: egui::Pos2, off: [f32; 2]| {
             [
@@ -564,7 +490,7 @@ impl App {
                 off[1] + (p.y - rect.top()) / rh * scale[1],
             ]
         };
-        let v = &mut self.views[axis];
+        let v = self.views[axis];
         let off0 = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
 
         if resp.drag_started() {
@@ -603,18 +529,13 @@ impl App {
             live: true,
         };
 
-        let mut u = self.base_uni();
+        let mut u = self.uni();
         u.p0[0] = axis as f32;
         u.p0[1] = self.cross[axis];
         u.p1 = [off[0], off[1], scale[0], scale[1]];
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
-            Draw {
-                slot: axis as u64,
-                uni: u,
-                base: self.base.clone().map(|v| (self.base_gen, v)),
-                detail: self.detail.clone().map(|v| (self.detail_gen, v)),
-            },
+            self.callback(axis as u64, u),
         ));
 
         if self.mode == Mode::Ortho {
@@ -629,9 +550,8 @@ impl App {
                 ui.painter().hline(rect.x_range(), y, stroke);
             }
         }
-        let unit = unit(&self.img.as_ref().unwrap().unit());
-        if self.scalebar {
-            scalebar(ui, rect, upp, &unit);
+        if scalebar {
+            scale_bar(ui, rect, upp, &unit(&self.img.as_ref().unwrap().unit()));
         }
         ui.painter().text(
             rect.left_top() + Vec2::new(8.0, 6.0),
@@ -644,12 +564,13 @@ impl App {
             egui::FontId::monospace(12.0),
             Color32::from_gray(190),
         );
+        resp.clicked() || resp.dragged() || resp.hovered() && resp.is_pointer_button_down_on()
     }
 
-    fn volume_view(&mut self, ui: &mut egui::Ui, size: Vec2) {
-        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::drag());
+    fn volume_view(&mut self, ui: &mut egui::Ui, size: Vec2) -> bool {
+        let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
         if self.base.is_none() || rect.width() < 2.0 {
-            return;
+            return false;
         }
         if resp.dragged() {
             let d = resp.drag_delta();
@@ -676,17 +597,12 @@ impl App {
             glam::Mat4::from_scale(ext) * glam::Mat4::from_translation(glam::Vec3::splat(-0.5));
         let inv = (proj * view * model).inverse();
 
-        let mut u = self.base_uni();
+        let mut u = self.uni();
         u.cam = [eye.x, eye.y, eye.z, 1.0];
         u.inv_vp = inv.to_cols_array_2d();
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
-            Draw {
-                slot: 3,
-                uni: u,
-                base: self.base.clone().map(|v| (self.base_gen, v)),
-                detail: self.detail.clone().map(|v| (self.detail_gen, v)),
-            },
+            self.callback(3, u),
         ));
         ui.painter().text(
             rect.left_top() + Vec2::new(8.0, 6.0),
@@ -695,31 +611,68 @@ impl App {
             egui::FontId::monospace(12.0),
             Color32::from_gray(190),
         );
+        resp.clicked() || resp.dragged()
     }
 
-    // ---- panel -----------------------------------------------------------
-
-    fn side_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.add_space(4.0);
-        ui.heading("OME-NGFF viewer");
-        ui.label(
-            RichText::new(&self.backend)
-                .small()
-                .color(Color32::from_gray(140)),
-        );
-        compat_note(ui);
-        ui.separator();
-
-        ui.label("Remote store (http/s3 URL)");
-        ui.add(egui::TextEdit::singleline(&mut self.url).desired_width(f32::INFINITY));
-        ui.horizontal(|ui| {
-            if ui.button("Open remote").clicked() && !self.url.is_empty() {
-                let s = local_or_http(&self.url);
-                self.open(s, ctx);
+    /// Draws this image into `rect`. Returns true if the user touched it.
+    fn viewport(
+        &mut self,
+        ui: &mut egui::Ui,
+        rect: egui::Rect,
+        scalebar: bool,
+        named: bool,
+    ) -> bool {
+        for p in &mut self.placed {
+            p.live = false;
+        }
+        let mut hit = false;
+        ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+            ui.set_clip_rect(rect);
+            let s = rect.size();
+            if self.base.is_none() {
+                ui.painter().text(
+                    rect.center(),
+                    egui::Align2::CENTER_CENTER,
+                    &self.status,
+                    egui::FontId::proportional(14.0),
+                    Color32::from_gray(140),
+                );
+                return;
             }
-            open_local_button(ui, &self.tx, ctx);
+            match self.mode {
+                Mode::Two => hit |= self.slice(ui, 0, s, scalebar),
+                Mode::Three => hit |= self.volume_view(ui, s),
+                Mode::Ortho => {
+                    ui.spacing_mut().item_spacing = Vec2::splat(2.0);
+                    let h = (s - Vec2::splat(2.0)) / 2.0;
+                    ui.horizontal(|ui| {
+                        hit |= self.slice(ui, 0, h, scalebar);
+                        hit |= self.slice(ui, 2, h, scalebar);
+                    });
+                    ui.horizontal(|ui| {
+                        hit |= self.slice(ui, 1, h, scalebar);
+                        ui.allocate_exact_size(h, egui::Sense::hover());
+                    });
+                }
+            }
         });
-        ui.add_space(2.0);
+        if named {
+            ui.painter().text(
+                rect.right_bottom() + Vec2::new(-10.0, -8.0),
+                egui::Align2::RIGHT_BOTTOM,
+                short(&self.title, 40),
+                egui::FontId::proportional(13.0),
+                Color32::from_gray(170),
+            );
+        }
+        hit
+    }
+
+    // ---- the per-image half of the sidebar -------------------------------
+
+    fn controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.label(RichText::new(short(&self.title, 34)).strong())
+            .on_hover_text(&self.title);
         ui.label(RichText::new(&self.status).small());
         if self.busy_base || self.busy_detail {
             let p = self.progress.load(Ordering::Relaxed) as f32 / 100.0;
@@ -734,26 +687,15 @@ impl App {
                     .text(RichText::new(label).small()),
             );
         }
-        ui.separator();
-
         let Some(img) = self.img.clone() else { return };
+        ui.separator();
         let mut reload = false;
 
-        ui.horizontal(|ui| {
-            ui.label(RichText::new("MODE:").strong());
-            ui.selectable_value(&mut self.mode, Mode::Two, "2D");
-            ui.selectable_value(&mut self.mode, Mode::Ortho, "Ortho");
-            ui.selectable_value(&mut self.mode, Mode::Three, "3D");
-        });
-        ui.checkbox(&mut self.scalebar, "scale bar");
-        ui.separator();
-
-        // --- controls that belong to this image ---
         if self.sources.len() > 1 {
             ui.horizontal(|ui| {
                 ui.label("image");
                 let old = self.source;
-                egui::ComboBox::from_id_salt("src")
+                egui::ComboBox::from_id_salt(("src", self.id))
                     .width(160.0)
                     .selected_text(self.sources[self.source].label.clone())
                     .show_ui(ui, |ui| {
@@ -800,7 +742,6 @@ impl App {
         }
         ui.separator();
 
-        // --- rendering ---
         ui.horizontal(|ui| {
             ui.label("gamma");
             ui.add(egui::Slider::new(&mut self.gamma, 0.2..=3.0).logarithmic(true));
@@ -847,15 +788,480 @@ impl App {
             }
         }
 
-        ui.separator();
-        if ui.button("Save screenshot (PNG)").clicked() {
-            self.shooting = true;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-        }
-        ui.add_space(6.0);
-
         if reload {
             self.load_base(ctx);
+        }
+    }
+}
+
+/// Titles come from dataset names and can be very long; keep the UI readable.
+fn short(s: &str, n: usize) -> String {
+    match s.char_indices().nth(n) {
+        Some((i, _)) => format!("{}…", &s[..i]),
+        None => s.to_string(),
+    }
+}
+
+fn in_plane(axis: usize) -> (usize, usize) {
+    match axis {
+        0 => (2, 1), // XY: x horizontal, y vertical
+        1 => (2, 0), // XZ
+        _ => (1, 0), // YZ
+    }
+}
+
+// =========================================================================
+// The app: a top bar, an optional sidebar, and a tiled grid of images.
+// =========================================================================
+
+pub struct App {
+    tx: Sender<Msg>,
+    rx: Receiver<Msg>,
+    cache: Arc<Mutex<Cache>>,
+    docs: Vec<Doc>,
+    active: usize,
+    next_id: u64,
+    gen: u64,
+
+    url: String,
+    show_side: bool,
+    scalebar: bool,
+    mode: Mode,
+    shooting: bool,
+    /// Column and row fractions of the tile grid, and the shape they were made for.
+    cols: Vec<f32>,
+    rows: Vec<f32>,
+    shape: (usize, usize, usize),
+    backend: String,
+    max_3d: usize,
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        let mut backend = "no wgpu render state".to_string();
+        let mut max_3d = 256;
+        if let Some(rs) = cc.wgpu_render_state.as_ref() {
+            max_3d = rs.device.limits().max_texture_dimension_3d as usize;
+            let info = rs.adapter.get_info();
+            backend = format!("{:?} · {}", info.backend, info.name);
+            rs.renderer
+                .write()
+                .callback_resources
+                .insert(Resources::new(&rs.device, rs.target_format));
+        }
+        cc.egui_ctx.set_theme(egui::Theme::Dark);
+        style(&cc.egui_ctx);
+        let (tx, rx) = channel();
+        #[allow(unused_mut)]
+        let mut app = App {
+            tx,
+            rx,
+            cache: Arc::new(Mutex::new(Cache::default())),
+            docs: vec![],
+            active: 0,
+            next_id: 0,
+            gen: 0,
+            url: "https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001240.zarr".into(),
+            show_side: true,
+            scalebar: true,
+            mode: Mode::Ortho,
+            shooting: false,
+            cols: vec![],
+            rows: vec![],
+            shape: (0, 0, 0),
+            backend,
+            max_3d,
+        };
+        // deep link: index.html#<store url> opens that dataset straight away
+        #[cfg(target_arch = "wasm32")]
+        if let Some(h) = web_sys::window().and_then(|w| w.location().hash().ok()) {
+            let h = h.trim_start_matches('#');
+            if !h.is_empty() {
+                app.url = h.to_string();
+                app.open(
+                    Store::Http(h.trim_end_matches('/').to_string()),
+                    &cc.egui_ctx,
+                );
+            }
+        }
+        app
+    }
+
+    fn open(&mut self, store: Store, ctx: &egui::Context) {
+        self.next_id += 1;
+        let doc = Doc::new(self.next_id, store, self.mode, self.tx.clone(), self);
+        doc.discover(ctx);
+        self.docs.push(doc);
+        self.active = self.docs.len() - 1;
+    }
+
+    fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok(m) = self.rx.try_recv() {
+            if let Msg::Open(s) = m {
+                self.open(s, ctx);
+                continue;
+            }
+            let (id, _) = match &m {
+                Msg::Sources(id, _) | Msg::Image(id, _) | Msg::Base(id, _) | Msg::Detail(id, _) => {
+                    (*id, ())
+                }
+                Msg::Open(_) => unreachable!(),
+            };
+            let Some(d) = self.docs.iter_mut().find(|d| d.id == id) else {
+                continue; // the image was closed while loading
+            };
+            match m {
+                Msg::Open(_) => unreachable!(),
+                Msg::Sources(_, r) => match *r {
+                    Ok(list) => {
+                        d.sources = list;
+                        d.open_source(ctx);
+                    }
+                    Err(e) => {
+                        d.busy_base = false;
+                        d.status = format!("Error: {e}");
+                    }
+                },
+                Msg::Image(_, r) => match *r {
+                    Ok(img) => d.on_image(img, ctx),
+                    Err(e) => {
+                        d.busy_base = false;
+                        d.status = format!("Error: {e}");
+                    }
+                },
+                Msg::Base(_, r) => {
+                    d.busy_base = false;
+                    match *r {
+                        Ok(v) => {
+                            self.gen += 1;
+                            d.on_base(v, self.gen);
+                        }
+                        Err(e) => d.status = format!("Error: {e}"),
+                    }
+                }
+                Msg::Detail(_, r) => {
+                    d.busy_detail = false;
+                    d.pending = None;
+                    match *r {
+                        Ok(v) => {
+                            self.gen += 1;
+                            d.detail_gen = self.gen;
+                            d.detail = Some(Arc::new(v));
+                        }
+                        Err(e) => d.status = format!("Error: {e}"),
+                    }
+                }
+            }
+        }
+    }
+
+    fn top_bar(&mut self, ctx: &egui::Context) {
+        egui::TopBottomPanel::top("bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                if ui
+                    .selectable_label(self.show_side, "Setup")
+                    .on_hover_text("Open a dataset, pick the view mode")
+                    .clicked()
+                {
+                    self.show_side = !self.show_side;
+                }
+                ui.separator();
+                let mut activate = None;
+                for (i, d) in self.docs.iter_mut().enumerate() {
+                    if ui
+                        .selectable_label(d.visible, short(&d.title, 22))
+                        .on_hover_text(format!("{}\n(click to show or hide)", d.title))
+                        .clicked()
+                    {
+                        d.visible = !d.visible;
+                        if d.visible {
+                            activate = Some(i);
+                        }
+                    }
+                }
+                if let Some(i) = activate {
+                    self.active = i;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Save screenshot (PNG)").clicked() {
+                        self.shooting = true;
+                        ctx.send_viewport_cmd(
+                            egui::ViewportCommand::Screenshot(Default::default()),
+                        );
+                    }
+                    ui.checkbox(&mut self.scalebar, "scale bar");
+                });
+            });
+        });
+    }
+
+    fn setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space(4.0);
+        ui.heading("OME-NGFF viewer");
+        ui.label(
+            RichText::new(&self.backend)
+                .small()
+                .color(Color32::from_gray(140)),
+        );
+        compat_note(ui);
+        ui.separator();
+
+        ui.label("Remote store (http/s3 URL)");
+        ui.add(egui::TextEdit::singleline(&mut self.url).desired_width(f32::INFINITY));
+        ui.horizontal(|ui| {
+            if ui.button("Open remote").clicked() && !self.url.is_empty() {
+                let s = local_or_http(&self.url);
+                self.open(s, ctx);
+            }
+            open_local_button(ui, &self.tx, ctx);
+        });
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("MODE:").strong());
+            let mut m = self.docs.get(self.active).map_or(self.mode, |d| d.mode);
+            let before = m;
+            ui.selectable_value(&mut m, Mode::Two, "2D");
+            ui.selectable_value(&mut m, Mode::Ortho, "Ortho");
+            ui.selectable_value(&mut m, Mode::Three, "3D");
+            if m != before {
+                self.mode = m; // also the default for the next image opened
+                if let Some(d) = self.docs.get_mut(self.active) {
+                    d.mode = m;
+                }
+            }
+        });
+
+        if self.docs.is_empty() {
+            return;
+        }
+        ui.separator();
+        ui.label(RichText::new("Images").strong());
+        let mut close = None;
+        let mut activate = None;
+        for (i, d) in self.docs.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut d.visible, "");
+                if ui
+                    .selectable_label(i == self.active, short(&d.title, 24))
+                    .on_hover_text(format!("{}\n(click for this image's controls)", d.title))
+                    .clicked()
+                {
+                    activate = Some(i);
+                    d.visible = true;
+                }
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.small_button("×").on_hover_text("Close").clicked() {
+                        close = Some(i);
+                    }
+                });
+            });
+        }
+        if let Some(i) = activate {
+            self.active = i;
+        }
+        if let Some(i) = close {
+            self.docs.remove(i);
+            self.active = self.active.min(self.docs.len().saturating_sub(1));
+        }
+    }
+
+    /// Splits `rect` into one cell per visible image, with draggable dividers.
+    fn tiles(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        let vis: Vec<usize> = (0..self.docs.len())
+            .filter(|i| self.docs[*i].visible)
+            .collect();
+        if vis.is_empty() {
+            ui.painter().text(
+                rect.center(),
+                egui::Align2::CENTER_CENTER,
+                "no image shown — open one from Setup",
+                egui::FontId::proportional(15.0),
+                Color32::from_gray(120),
+            );
+            return;
+        }
+        let n = vis.len();
+        // pick the column count that leaves cells closest to square
+        let cols = (1..=n)
+            .min_by_key(|c| {
+                let (w, h) = (
+                    rect.width() / *c as f32,
+                    rect.height() / n.div_ceil(*c) as f32,
+                );
+                ((w / h).max(h / w) * 1000.0) as i64
+            })
+            .unwrap_or(1);
+        let rows = n.div_ceil(cols);
+        if self.shape != (n, cols, rows) {
+            self.shape = (n, cols, rows);
+            self.cols = vec![1.0 / cols as f32; cols];
+            self.rows = vec![1.0 / rows as f32; rows];
+        }
+
+        let edges = |frac: &[f32], lo: f32, span: f32| {
+            let mut e = vec![lo];
+            let mut acc = 0.0;
+            for f in frac {
+                acc += f;
+                e.push(lo + acc * span);
+            }
+            e
+        };
+        let xs = edges(&self.cols, rect.left(), rect.width());
+        let ys = edges(&self.rows, rect.top(), rect.height());
+
+        let mut hit = None;
+        for (k, &di) in vis.iter().enumerate() {
+            let (r, c) = (k / cols, k % cols);
+            // a short last row spreads its cells over the whole width
+            let last = r == rows - 1 && n - r * cols < cols;
+            let cell = if last {
+                let m = n - r * cols;
+                let w = rect.width() / m as f32;
+                egui::Rect::from_min_max(
+                    egui::pos2(rect.left() + c as f32 * w, ys[r]),
+                    egui::pos2(rect.left() + (c + 1) as f32 * w, ys[r + 1]),
+                )
+            } else {
+                egui::Rect::from_min_max(egui::pos2(xs[c], ys[r]), egui::pos2(xs[c + 1], ys[r + 1]))
+            }
+            .shrink(2.0);
+            self.docs[di].slot_base = (k as u64 % TILES) * VIEWS;
+            if self.docs[di].viewport(ui, cell, self.scalebar, n > 1) {
+                hit = Some(di);
+            }
+            if di == self.active && n > 1 {
+                ui.painter().rect_stroke(
+                    cell.expand(1.0),
+                    2.0,
+                    egui::Stroke::new(1.5_f32, ui.visuals().selection.bg_fill),
+                    egui::StrokeKind::Outside,
+                );
+            }
+        }
+        if let Some(di) = hit {
+            self.active = di;
+        }
+
+        // dividers
+        let stroke = egui::Stroke::new(1.0_f32, Color32::from_gray(70));
+        for (axis, frac) in [(0usize, xs.clone()), (1, ys.clone())] {
+            for i in 1..frac.len() - 1 {
+                let p = frac[i];
+                let hitbox = if axis == 0 {
+                    egui::Rect::from_min_max(
+                        egui::pos2(p - 4.0, rect.top()),
+                        egui::pos2(p + 4.0, rect.bottom()),
+                    )
+                } else {
+                    egui::Rect::from_min_max(
+                        egui::pos2(rect.left(), p - 4.0),
+                        egui::pos2(rect.right(), p + 4.0),
+                    )
+                };
+                let resp = ui.interact(
+                    hitbox,
+                    ui.id().with(("div", axis, i)),
+                    egui::Sense::click_and_drag(),
+                );
+                if resp.hovered() || resp.dragged() {
+                    ui.ctx().set_cursor_icon(if axis == 0 {
+                        egui::CursorIcon::ResizeHorizontal
+                    } else {
+                        egui::CursorIcon::ResizeVertical
+                    });
+                }
+                if resp.dragged() {
+                    let (d, span, f) = if axis == 0 {
+                        (resp.drag_delta().x, rect.width(), &mut self.cols)
+                    } else {
+                        (resp.drag_delta().y, rect.height(), &mut self.rows)
+                    };
+                    let step = d / span.max(1.0);
+                    if f[i - 1] + step > 0.08 && f[i] - step > 0.08 {
+                        f[i - 1] += step;
+                        f[i] -= step;
+                    }
+                }
+                if axis == 0 {
+                    ui.painter().vline(p, rect.y_range(), stroke);
+                } else {
+                    ui.painter().hline(rect.x_range(), p, stroke);
+                }
+            }
+        }
+    }
+
+    fn screenshot(&mut self, ctx: &egui::Context) {
+        if !self.shooting {
+            return;
+        }
+        // the frame carrying the screenshot only happens if we ask for it
+        ctx.request_repaint();
+        let shot = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        if let Some(image) = shot {
+            self.shooting = false;
+            let msg = save_png(&image)
+                .and_then(deliver)
+                .unwrap_or_else(|| "Screenshot failed.".into());
+            if let Some(d) = self.docs.get_mut(self.active) {
+                d.status = msg;
+            }
+        }
+    }
+}
+
+impl eframe::App for App {
+    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+        self.poll(ctx);
+        self.screenshot(ctx);
+        self.top_bar(ctx);
+
+        if self.show_side {
+            egui::SidePanel::left("side")
+                .default_width(330.0)
+                .width_range(280.0..=560.0)
+                .resizable(true)
+                .show(ctx, |ui| {
+                    egui::ScrollArea::vertical()
+                        .auto_shrink([false, false])
+                        .show(ui, |ui| {
+                            self.setup(ui, ctx);
+                            if let Some(d) = self.docs.get_mut(self.active) {
+                                ui.separator();
+                                d.controls(ui, ctx);
+                                ui.add_space(8.0);
+                            }
+                        });
+                });
+        }
+
+        egui::CentralPanel::default()
+            .frame(egui::Frame::NONE.fill(Color32::BLACK))
+            .show(ctx, |ui| {
+                let rect = ui.max_rect();
+                self.tiles(ui, rect);
+            });
+
+        for d in &mut self.docs {
+            d.stream(ctx);
+        }
+        // release the textures of images that were closed
+        let alive: Vec<u64> = self.docs.iter().map(|d| d.id).collect();
+        if let Some(rs) = frame.wgpu_render_state() {
+            if let Some(r) = rs
+                .renderer
+                .write()
+                .callback_resources
+                .get_mut::<Resources>()
+            {
+                r.retain(&alive);
+            }
         }
     }
 }
@@ -1018,7 +1424,7 @@ fn rescale(v: f64, unit: &str) -> (f64, String) {
 }
 
 /// Bar of a round physical length, about 110 px long, in the corner of a view.
-fn scalebar(ui: &mut egui::Ui, rect: egui::Rect, upp: f32, unit: &str) {
+fn scale_bar(ui: &mut egui::Ui, rect: egui::Rect, upp: f32, unit: &str) {
     let raw = (110.0 * upp) as f64;
     if !(raw.is_finite() && raw > 0.0) {
         return;
@@ -1099,7 +1505,7 @@ fn open_local_button(ui: &mut egui::Ui, tx: &Sender<Msg>, ctx: &egui::Context) {
         let (tx, ctx) = (tx.clone(), ctx.clone());
         spawn(async move {
             if let Some(d) = crate::store::wasm_fs::pick().await {
-                let _ = tx.send(Msg::Store(Store::Fs(d)));
+                let _ = tx.send(Msg::Open(Store::Fs(d)));
                 ctx.request_repaint();
             }
         });
@@ -1144,66 +1550,4 @@ fn deliver(png: Vec<u8>) -> Option<String> {
     let p = std::env::current_dir().ok()?.join("screenshot.png");
     std::fs::write(&p, png).ok()?;
     Some(format!("Screenshot saved to {}", p.display()))
-}
-
-impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
-        self.poll(ctx);
-        if self.shooting {
-            // the frame carrying the screenshot only happens if we ask for it
-            ctx.request_repaint();
-            let shot = ctx.input(|i| {
-                i.events.iter().find_map(|e| match e {
-                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                    _ => None,
-                })
-            });
-            if let Some(image) = shot {
-                self.shooting = false;
-                self.status = save_png(&image)
-                    .and_then(deliver)
-                    .unwrap_or_else(|| "Screenshot failed.".into());
-            }
-        }
-
-        egui::SidePanel::left("side")
-            .default_width(320.0)
-            .width_range(260.0..=520.0)
-            .resizable(true)
-            .show(ctx, |ui| {
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| self.side_panel(ui, ctx));
-            });
-
-        for p in &mut self.placed {
-            p.live = false;
-        }
-        egui::CentralPanel::default()
-            .frame(egui::Frame::NONE.fill(Color32::BLACK))
-            .show(ctx, |ui| {
-                let s = ui.available_size();
-                if self.base.is_none() {
-                    ui.centered_and_justified(|ui| ui.label("no image loaded"));
-                    return;
-                }
-                match self.mode {
-                    Mode::Two => self.slice(ui, 0, s),
-                    Mode::Three => self.volume_view(ui, s),
-                    Mode::Ortho => {
-                        ui.spacing_mut().item_spacing = Vec2::splat(2.0);
-                        let h = (s - Vec2::splat(2.0)) / 2.0;
-                        ui.horizontal(|ui| {
-                            self.slice(ui, 0, h);
-                            self.slice(ui, 2, h);
-                        });
-                        ui.horizontal(|ui| {
-                            self.slice(ui, 1, h);
-                            ui.allocate_exact_size(h, egui::Sense::hover());
-                        });
-                    }
-                }
-            });
-        self.stream(ctx);
-    }
 }
