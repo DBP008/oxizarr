@@ -1994,6 +1994,7 @@ dependencies = [
  "js-sys",
  "log",
  "lz4_flex",
+ "png",
  "pollster",
  "ruzstd",
  "serde_json",

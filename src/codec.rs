@@ -63,7 +63,7 @@ pub fn blosc(src: &[u8]) -> Result<Vec<u8>, String> {
         return Err("blosc: short header".into());
     }
     let flags = src[2];
-    let elem = src[3] as usize;
+    let elem = (src[3] as usize).max(1);
     let rd = |o: usize| u32::from_le_bytes(src[o..o + 4].try_into().unwrap()) as usize;
     let (nbytes, blocksize) = (rd(4), rd(8));
     if flags & 2 != 0 {
@@ -116,20 +116,15 @@ pub fn blosc(src: &[u8]) -> Result<Vec<u8>, String> {
                 c => return Err(format!("blosc: compressor format {c} not supported")),
             });
         }
-        if elem > 1 {
-            block = if flags & 4 != 0 {
-                // blosc skips bitshuffle entirely unless the block holds a whole
-                // number of 8-element groups (see blosc_internal_bitshuffle)
-                if (block.len() / elem) % 8 == 0 {
-                    bitunshuffle(&block, elem)
-                } else {
-                    block
-                }
-            } else if flags & 1 != 0 {
-                unshuffle(&block, elem)
-            } else {
-                block
-            };
+        // byte shuffle is a no-op at typesize 1, but bit shuffle is not; and blosc
+        // leaves a block alone unless it holds a whole number of 8-element groups
+        // (see blosc_c / blosc_internal_bitshuffle in c-blosc)
+        if flags & 4 != 0 {
+            if (block.len() / elem) % 8 == 0 {
+                block = bitunshuffle(&block, elem);
+            }
+        } else if flags & 1 != 0 && elem > 1 {
+            block = unshuffle(&block, elem);
         }
         out.extend_from_slice(&block);
     }

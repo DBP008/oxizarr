@@ -1,5 +1,5 @@
 //! Just enough Zarr v2/v3 to read an OME-NGFF image: array metadata, chunk keys,
-//! codec chain, and a decode to f32. No sharding, no filters, no writing.
+//! codec chain including sharding, and a decode to f32. No v2 filters, no writing.
 use crate::codec;
 use serde_json::Value;
 
@@ -85,14 +85,75 @@ enum Comp {
     Zlib,
 }
 
+/// A bytes -> bytes codec chain: at most one compressor, plus endianness and an
+/// optional trailing checksum. That is every chain OME-Zarr actually writes.
+#[derive(Clone, Copy)]
+struct Chain {
+    big: bool,
+    comp: Comp,
+    crc: bool,
+}
+
+impl Default for Chain {
+    fn default() -> Self {
+        Chain {
+            big: false,
+            comp: Comp::None,
+            crc: false,
+        }
+    }
+}
+
+impl Chain {
+    fn parse(list: &[Value]) -> Result<Chain, String> {
+        let mut c = Chain::default();
+        for e in list {
+            match e["name"].as_str().unwrap_or("") {
+                "bytes" => c.big = e["configuration"]["endian"] == "big",
+                "blosc" => c.comp = Comp::Blosc,
+                "gzip" => c.comp = Comp::Gzip,
+                "zstd" => c.comp = Comp::Zstd,
+                "zlib" => c.comp = Comp::Zlib,
+                "crc32c" => c.crc = true,
+                n => return Err(format!("unsupported codec `{n}`")),
+            }
+        }
+        Ok(c)
+    }
+
+    fn decode(self, raw: &[u8]) -> Result<Vec<u8>, String> {
+        let raw = if self.crc && raw.len() >= 4 {
+            &raw[..raw.len() - 4]
+        } else {
+            raw
+        };
+        match self.comp {
+            Comp::None => Ok(raw.to_vec()),
+            Comp::Blosc => codec::blosc(raw),
+            Comp::Gzip => codec::gzip(raw),
+            Comp::Zstd => codec::zstd(raw),
+            Comp::Zlib => codec::zlib(raw),
+        }
+    }
+}
+
+/// `sharding_indexed`: one stored object holds a grid of inner chunks plus an index
+/// of (offset, length) pairs. Common in OME-Zarr v0.5.
+#[derive(Clone)]
+struct Shard {
+    inner: Vec<usize>,
+    codecs: Chain,
+    index_at_end: bool,
+    index_crc: bool,
+}
+
 #[derive(Clone)]
 pub struct Array {
     pub shape: Vec<usize>,
     pub chunks: Vec<usize>,
     pub dtype: DType,
-    big: bool,
-    comp: Comp,
-    crc: bool,
+    chain: Chain,
+    shard: Option<Shard>,
     prefix: &'static str,
     sep: String,
     pub fill: f32,
@@ -123,9 +184,12 @@ impl Array {
             shape,
             chunks: vec![],
             dtype,
-            big,
-            comp: Comp::None,
-            crc: false,
+            chain: Chain {
+                big,
+                comp: Comp::None,
+                crc: false,
+            },
+            shard: None,
             prefix: "",
             sep: ".".into(),
             fill: json
@@ -146,15 +210,24 @@ impl Array {
             if let Some(s) = ke["configuration"]["separator"].as_str() {
                 a.sep = s.into();
             }
-            for c in json["codecs"].as_array().map(|v| &v[..]).unwrap_or(&[]) {
-                match c["name"].as_str().unwrap_or("") {
-                    "bytes" => a.big = c["configuration"]["endian"] == "big",
-                    "blosc" => a.comp = Comp::Blosc,
-                    "gzip" => a.comp = Comp::Gzip,
-                    "zstd" => a.comp = Comp::Zstd,
-                    "zlib" => a.comp = Comp::Zlib,
-                    "crc32c" => a.crc = true,
-                    n => return Err(format!("unsupported codec `{n}`")),
+            let codecs = json["codecs"].as_array().map(|v| &v[..]).unwrap_or(&[]);
+            match codecs.iter().find(|c| c["name"] == "sharding_indexed") {
+                None => a.chain = Chain::parse(codecs)?,
+                Some(sh) => {
+                    let cfg = &sh["configuration"];
+                    let inner = usizes(&cfg["chunk_shape"]).ok_or("shard without chunk_shape")?;
+                    let ic = cfg["index_codecs"]
+                        .as_array()
+                        .map(|v| &v[..])
+                        .unwrap_or(&[]);
+                    a.shard = Some(Shard {
+                        inner,
+                        codecs: Chain::parse(
+                            cfg["codecs"].as_array().map(|v| &v[..]).unwrap_or(&[]),
+                        )?,
+                        index_at_end: cfg["index_location"] != "start",
+                        index_crc: ic.iter().any(|c| c["name"] == "crc32c"),
+                    });
                 }
             }
         } else {
@@ -168,7 +241,7 @@ impl Array {
             {
                 return Err("zarr v2 filters not supported".into());
             }
-            a.comp = match json["compressor"]["id"].as_str() {
+            a.chain.comp = match json["compressor"]["id"].as_str() {
                 None => Comp::None,
                 Some("blosc") => Comp::Blosc,
                 Some("gzip") => Comp::Gzip,
@@ -183,14 +256,6 @@ impl Array {
         Ok(a)
     }
 
-    pub fn grid(&self) -> Vec<usize> {
-        self.shape
-            .iter()
-            .zip(&self.chunks)
-            .map(|(s, c)| s.div_ceil(*c))
-            .collect()
-    }
-
     pub fn key(&self, idx: &[usize]) -> String {
         let ids: Vec<String> = idx.iter().map(|i| i.to_string()).collect();
         if self.prefix.is_empty() {
@@ -200,29 +265,127 @@ impl Array {
         }
     }
 
-    /// Decoded chunk, always full chunk_shape sized (edge chunks include padding).
-    pub fn decode(&self, raw: &[u8]) -> Result<Vec<f32>, String> {
-        let mut raw = raw;
-        let stripped;
-        if self.crc && raw.len() >= 4 {
-            stripped = &raw[..raw.len() - 4];
-            raw = stripped;
+    /// Effective size of chunk `ci`: the nominal chunk shape clipped to the array.
+    /// Writers may declare chunks far larger than the array itself, so never
+    /// materialise the nominal shape.
+    pub fn clipped(&self, ci: &[usize]) -> Vec<usize> {
+        (0..self.chunks.len())
+            .map(|i| self.chunks[i].min(self.shape[i].saturating_sub(ci[i] * self.chunks[i])))
+            .collect()
+    }
+
+    /// Decodes chunk `ci`, returning only the part that lies inside the array,
+    /// in C order over `self.clipped(ci)`.
+    pub fn decode(&self, ci: &[usize], raw: &[u8]) -> Result<Vec<f32>, String> {
+        let eff = self.clipped(ci);
+        if eff.is_empty() || eff.iter().any(|n| *n == 0) {
+            return Ok(vec![]);
         }
-        let bytes = match self.comp {
-            Comp::None => raw.to_vec(),
-            Comp::Blosc => codec::blosc(raw)?,
-            Comp::Gzip => codec::gzip(raw)?,
-            Comp::Zstd => codec::zstd(raw)?,
-            Comp::Zlib => codec::zlib(raw)?,
-        };
-        let n: usize = self.chunks.iter().product();
+        match &self.shard {
+            None => self.plain(&self.chain.decode(raw)?, &eff),
+            Some(sh) => self.unshard(sh, raw, &eff),
+        }
+    }
+
+    fn read_at(&self, bytes: &[u8], i: usize, big: bool) -> Result<f32, String> {
         let sz = self.dtype.size();
-        if bytes.len() < n * sz {
-            return Err(format!("chunk short: {} < {}", bytes.len(), n * sz));
+        let b = bytes
+            .get(i * sz..(i + 1) * sz)
+            .ok_or("chunk shorter than its shape")?;
+        Ok(self.dtype.read(b, big))
+    }
+
+    /// Pulls the in-bounds box out of a full (fill-padded) chunk buffer.
+    fn plain(&self, bytes: &[u8], eff: &[usize]) -> Result<Vec<f32>, String> {
+        let rank = self.chunks.len();
+        let n: usize = eff.iter().product();
+        let mut out = Vec::with_capacity(n);
+        let mut idx = vec![0usize; rank];
+        'v: loop {
+            let mut flat = 0usize;
+            for i in 0..rank {
+                flat = flat * self.chunks[i] + idx[i];
+            }
+            out.push(self.read_at(bytes, flat, self.chain.big)?);
+            for i in (0..rank).rev() {
+                idx[i] += 1;
+                if idx[i] < eff[i] {
+                    continue 'v;
+                }
+                idx[i] = 0;
+            }
+            return Ok(out);
         }
-        Ok((0..n)
-            .map(|i| self.dtype.read(&bytes[i * sz..], self.big))
-            .collect())
+    }
+
+    /// Expands a shard by decoding the inner chunks that reach into the array.
+    fn unshard(&self, sh: &Shard, raw: &[u8], eff: &[usize]) -> Result<Vec<f32>, String> {
+        let rank = self.chunks.len();
+        let grid: Vec<usize> = self
+            .chunks
+            .iter()
+            .zip(&sh.inner)
+            .map(|(c, i)| c.div_ceil(*i))
+            .collect();
+        let nsub: usize = grid.iter().product();
+        let idx_len = nsub * 16 + if sh.index_crc { 4 } else { 0 };
+        if raw.len() < idx_len {
+            return Err("shard shorter than its index".into());
+        }
+        let index = if sh.index_at_end {
+            &raw[raw.len() - idx_len..]
+        } else {
+            &raw[..idx_len]
+        };
+        let mut out = vec![self.fill; eff.iter().product()];
+
+        for s in 0..nsub {
+            let off = u64::from_le_bytes(index[s * 16..s * 16 + 8].try_into().unwrap());
+            let len = u64::from_le_bytes(index[s * 16 + 8..s * 16 + 16].try_into().unwrap());
+            if off == u64::MAX || len == 0 {
+                continue; // empty inner chunk: keep the fill value
+            }
+            // position of this inner chunk inside the shard, C order over `grid`
+            let mut base = vec![0usize; rank];
+            let mut rem = s;
+            for i in (0..rank).rev() {
+                base[i] = rem % grid[i] * sh.inner[i];
+                rem /= grid[i];
+            }
+            if (0..rank).any(|i| base[i] >= eff[i]) {
+                continue; // entirely outside the array
+            }
+            let (a, b) = (off as usize, (off + len) as usize);
+            let bytes = sh
+                .codecs
+                .decode(raw.get(a..b).ok_or("shard index out of range")?)?;
+            // walk only the part of the inner chunk that lands inside the array:
+            // shards are mostly padding here, so touching all of it is wasteful
+            let lim: Vec<usize> = (0..rank)
+                .map(|i| sh.inner[i].min(eff[i] - base[i]))
+                .collect();
+            let (mut si, mut di) = (vec![1usize; rank], vec![1usize; rank]);
+            for i in (0..rank - 1).rev() {
+                si[i] = si[i + 1] * sh.inner[i + 1];
+                di[i] = di[i + 1] * eff[i + 1];
+            }
+            let dst0: usize = (0..rank).map(|i| base[i] * di[i]).sum();
+            let mut sub = vec![0usize; rank];
+            'e: loop {
+                let src: usize = (0..rank).map(|i| sub[i] * si[i]).sum();
+                let dst: usize = dst0 + (0..rank).map(|i| sub[i] * di[i]).sum::<usize>();
+                out[dst] = self.read_at(&bytes, src, sh.codecs.big)?;
+                for i in (0..rank).rev() {
+                    sub[i] += 1;
+                    if sub[i] < lim[i] {
+                        continue 'e;
+                    }
+                    sub[i] = 0;
+                }
+                break;
+            }
+        }
+        Ok(out)
     }
 }
 
@@ -230,6 +393,73 @@ impl Array {
 mod tests {
     use super::*;
     const DS: &str = "/home/davide.panzeri/Documents/ome-ngff-holoviews/QEHF1_CC307-1_H9c2_Hoechst_DHAP_A43-5_1-3um_358x163.imzml_deconvolved.ome.zarr/0";
+
+    /// A hand-built 4x4 shard of 2x2 inner chunks, one of them empty.
+    #[test]
+    fn sharding_indexed() {
+        let meta: Value = serde_json::from_str(
+            r#"{"zarr_format":3,"node_type":"array","shape":[4,4],"data_type":"uint8",
+                "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,4]}},
+                "chunk_key_encoding":{"name":"default"},"fill_value":9,
+                "codecs":[{"name":"sharding_indexed","configuration":{
+                    "chunk_shape":[2,2],
+                    "codecs":[{"name":"bytes","configuration":{"endian":"little"}}],
+                    "index_codecs":[{"name":"bytes","configuration":{"endian":"little"}}]}}]}"#,
+        )
+        .unwrap();
+        let a = Array::parse(&meta).unwrap();
+
+        // inner chunks in C order: (0,0) (0,1) (1,0) (1,1); leave (1,0) empty
+        let bodies: [Option<[u8; 4]>; 4] = [
+            Some([1, 2, 3, 4]),
+            Some([5, 6, 7, 8]),
+            None,
+            Some([13, 14, 15, 16]),
+        ];
+        let mut data = Vec::new();
+        let mut index = Vec::new();
+        for b in bodies {
+            match b {
+                Some(v) => {
+                    index.extend_from_slice(&(data.len() as u64).to_le_bytes());
+                    index.extend_from_slice(&(v.len() as u64).to_le_bytes());
+                    data.extend_from_slice(&v);
+                }
+                None => index.extend_from_slice(&[u64::MAX.to_le_bytes(); 2].concat()),
+            }
+        }
+        data.extend_from_slice(&index); // index_location defaults to "end"
+
+        let v = a.decode(&[0, 0], &data).unwrap();
+        #[rustfmt::skip]
+        let want = [
+            1.0, 2.0, 5.0, 6.0,
+            3.0, 4.0, 7.0, 8.0,
+            9.0, 9.0, 13.0, 14.0,
+            9.0, 9.0, 15.0, 16.0,
+        ];
+        assert_eq!(v, want);
+    }
+
+    /// Writers declare chunks bigger than the array; decode must clip, not allocate
+    /// the nominal shape (some IDR v0.5 arrays are 64x64 with a 2048x2048 chunk).
+    #[test]
+    fn chunk_larger_than_array() {
+        let meta: Value = serde_json::from_str(
+            r#"{"zarr_format":3,"node_type":"array","shape":[3,2],"data_type":"uint8",
+                "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[4,4]}},
+                "chunk_key_encoding":{"name":"default"},"fill_value":0,
+                "codecs":[{"name":"bytes","configuration":{"endian":"little"}}]}"#,
+        )
+        .unwrap();
+        let a = Array::parse(&meta).unwrap();
+        assert_eq!(a.clipped(&[0, 0]), vec![3, 2]);
+        let raw: Vec<u8> = (0..16).collect(); // full 4x4 chunk, row-major
+        assert_eq!(
+            a.decode(&[0, 0], &raw).unwrap(),
+            [0.0, 1.0, 4.0, 5.0, 8.0, 9.0]
+        );
+    }
 
     /// Ground truth from `zarr`+`numpy` on chunk (0,0,0,0) of the sample dataset.
     #[test]
@@ -240,7 +470,7 @@ mod tests {
         assert_eq!(a.shape, vec![26, 3, 163, 358]);
         assert_eq!(a.key(&[0, 1, 0, 0]), "c/0/1/0/0");
         let raw = std::fs::read(format!("{DS}/{}", a.key(&[0, 0, 0, 0]))).unwrap();
-        let v = a.decode(&raw).unwrap();
+        let v = a.decode(&[0, 0, 0, 0], &raw).unwrap();
         assert_eq!(v.len(), 163 * 358);
         let (mn, mx) = v
             .iter()

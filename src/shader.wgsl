@@ -1,17 +1,24 @@
-// One shader for all three modes: an axis-aligned slice, or a MIP ray-march.
-// Channels live in the same 3D texture, interleaved along z: layer = z * nc + c.
+// One shader for all modes: an axis-aligned slice, or a MIP ray-march.
+// Two volumes are bound: `base` covers the whole image at a coarse level, `det`
+// covers the region currently in view at a finer one. Sampling prefers `det`
+// wherever it reaches, so panning and zooming never show a hole.
+// Channels are interleaved along z in both: layer = z * nc + c.
 
 struct Uni {
   inv_vp: mat4x4<f32>,
   cam:    vec4<f32>,  // xyz: eye in unit-cube space, w: 0 = slice, 1 = raycast
   p0:     vec4<f32>,  // x: slice axis (0=z 1=y 2=x), y: slice pos, z: nc, w: steps
   p1:     vec4<f32>,  // slice view transform: offset.xy, scale.xy
-  dims:   vec4<f32>,  // nx, ny, nz, gamma
+  base:   vec4<f32>,  // base dims xyz, gamma
+  det:    vec4<f32>,  // detail dims xyz, 1 if a detail volume is bound
+  dmin:   vec4<f32>,  // detail box lower corner, in 0..1 of the image
+  dmax:   vec4<f32>,  // detail box upper corner
   color:  array<vec4<f32>, 16>,  // rgb + on
-  win:    array<vec4<f32>, 16>,  // lo, hi (0..1 of stored range), unused, unused
+  win:    array<vec4<f32>, 16>,  // lo, hi (0..1 of stored range), colormap index, _
 };
 @group(0) @binding(0) var<uniform> u: Uni;
-@group(0) @binding(1) var vol: texture_3d<f32>;
+@group(0) @binding(1) var base_tex: texture_3d<f32>;
+@group(0) @binding(2) var det_tex: texture_3d<f32>;
 
 struct VOut { @builtin(position) pos: vec4<f32>, @location(0) uv: vec2<f32> };
 
@@ -27,24 +34,75 @@ fn vs(@builtin(vertex_index) i: u32) -> VOut {
 
 fn nc() -> i32 { return i32(u.p0.z); }
 
-// p is in normalised volume space (x,y,z in 0..1); returns raw 0..1 intensity.
+// p is in normalised image space (x,y,z in 0..1); returns raw 0..1 intensity.
 fn fetch(p: vec3<f32>, c: i32) -> f32 {
-  let v = vec3<i32>(clamp(p, vec3<f32>(0.0), vec3<f32>(0.999999)) * u.dims.xyz);
-  return textureLoad(vol, vec3<i32>(v.x, v.y, v.z * nc() + c), 0).r;
+  if (u.det.w > 0.5 && all(p >= u.dmin.xyz) && all(p < u.dmax.xyz)) {
+    let q = (p - u.dmin.xyz) / max(u.dmax.xyz - u.dmin.xyz, vec3<f32>(1e-9));
+    let v = vec3<i32>(clamp(q, vec3<f32>(0.0), vec3<f32>(0.999999)) * u.det.xyz);
+    return textureLoad(det_tex, vec3<i32>(v.x, v.y, v.z * nc() + c), 0).r;
+  }
+  let v = vec3<i32>(clamp(p, vec3<f32>(0.0), vec3<f32>(0.999999)) * u.base.xyz);
+  return textureLoad(base_tex, vec3<i32>(v.x, v.y, v.z * nc() + c), 0).r;
 }
 
 fn inside(p: vec3<f32>) -> bool {
   return all(p >= vec3<f32>(0.0)) && all(p <= vec3<f32>(1.0));
 }
 
+// Polynomial fits of the matplotlib colormaps (Matt Zucker's least-squares coefficients).
+fn poly(t: f32, c0: vec3<f32>, c1: vec3<f32>, c2: vec3<f32>, c3: vec3<f32>,
+        c4: vec3<f32>, c5: vec3<f32>, c6: vec3<f32>) -> vec3<f32> {
+  return clamp(c0 + t * (c1 + t * (c2 + t * (c3 + t * (c4 + t * (c5 + t * c6))))),
+               vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
+fn colormap(id: i32, t: f32, solid: vec3<f32>) -> vec3<f32> {
+  switch (id) {
+    case 1: { return vec3<f32>(t); }
+    case 2: {
+      return poly(t, vec3<f32>(0.2777, 0.0054, 0.3341), vec3<f32>(0.1051, 1.4046, 1.3846),
+        vec3<f32>(-0.3309, 0.2148, 0.0951), vec3<f32>(-4.6342, -5.7991, -19.3324),
+        vec3<f32>(6.2283, 14.1799, 56.6906), vec3<f32>(4.7764, -13.7451, -65.3530),
+        vec3<f32>(-5.4355, 4.6459, 26.3124));
+    }
+    case 3: {
+      return poly(t, vec3<f32>(0.0587, 0.0233, 0.5433), vec3<f32>(2.1765, 0.2384, 0.7540),
+        vec3<f32>(-2.6895, -7.4559, 3.1108), vec3<f32>(6.1303, 42.3462, -28.5189),
+        vec3<f32>(-11.1074, -82.6663, 60.1398), vec3<f32>(10.0231, 71.4136, -54.0722),
+        vec3<f32>(-3.6587, -22.9315, 18.1919));
+    }
+    case 4: {
+      return poly(t, vec3<f32>(0.0002, 0.0017, -0.0195), vec3<f32>(0.1065, 0.5640, 3.9327),
+        vec3<f32>(11.6025, -3.9729, -15.9424), vec3<f32>(-41.7040, 17.4364, 44.3541),
+        vec3<f32>(77.1629, -33.4024, -81.8073), vec3<f32>(-71.3194, 32.6261, 73.2095),
+        vec3<f32>(25.1311, -12.2427, -23.0703));
+    }
+    case 5: {
+      return poly(t, vec3<f32>(-0.0021, -0.0007, -0.0054), vec3<f32>(0.2517, 0.6775, 2.4940),
+        vec3<f32>(8.3537, -3.5777, 0.3145), vec3<f32>(-27.6687, 14.2647, -13.6492),
+        vec3<f32>(52.1761, -27.9436, 12.9442), vec3<f32>(-50.7685, 29.0466, 4.2342),
+        vec3<f32>(18.6557, -11.4898, -5.6020));
+    }
+    default: { return solid * t; }
+  }
+}
+
 fn shade(inten: array<f32, 16>) -> vec3<f32> {
-  var acc = vec3<f32>(0.0);
   var v = inten;
+  var n_on = 0;
+  for (var c = 0; c < nc(); c = c + 1) {
+    if (u.color[c].w >= 0.5) { n_on = n_on + 1; }
+  }
+  var acc = vec3<f32>(0.0);
   for (var c = 0; c < nc(); c = c + 1) {
     let w = u.win[c];
     if (u.color[c].w < 0.5) { continue; }
-    let t = pow(clamp((v[c] - w.x) / max(w.y - w.x, 1e-6), 0.0, 1.0), u.dims.w);
-    acc += u.color[c].xyz * t;
+    let t = pow(clamp((v[c] - w.x) / max(w.y - w.x, 1e-6), 0.0, 1.0), u.base.w);
+    var rgb = colormap(i32(w.z), t, u.color[c].xyz);
+    // overlaid colormaps have to fade to black or their floor colour washes out
+    // the other channels; on its own a colormap is shown as it really is
+    if (n_on > 1 && i32(w.z) > 1) { rgb = rgb * t; }
+    acc += rgb;
   }
   return acc;
 }

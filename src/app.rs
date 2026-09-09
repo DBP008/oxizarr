@@ -1,11 +1,11 @@
-use crate::ngff::{self, Channel, Image, Volume};
+use crate::ngff::{self, Cache, Channel, Cmap, Image, Roi, Source, Volume};
 use crate::render::{Draw, Resources, Uni};
 use crate::store::{spawn, Store};
 use eframe::egui_wgpu;
 use egui::{Color32, RichText, Vec2};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 #[derive(PartialEq, Clone, Copy)]
 pub enum Mode {
@@ -17,8 +17,10 @@ pub enum Mode {
 enum Msg {
     #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
     Store(Store),
+    Sources(Box<Result<Vec<Source>, String>>),
     Image(Box<Result<Image, String>>),
-    Volume(Box<Result<Volume, String>>),
+    Base(Box<Result<Volume, String>>),
+    Detail(Box<Result<Volume, String>>),
 }
 
 /// Pan/zoom for one slice view. Centre is in normalised plane coords.
@@ -36,31 +38,64 @@ impl Default for View {
     }
 }
 
+/// What a slice view showed last frame: units per pixel, plane offset and span.
+#[derive(Clone, Copy, Default)]
+struct Placed {
+    upp: f32,
+    off: [f32; 2],
+    scale: [f32; 2],
+    live: bool,
+}
+
+#[derive(PartialEq, Clone, Copy)]
+enum Drag {
+    None,
+    Pan,
+    Cross,
+}
+
 pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
     progress: Arc<AtomicU32>,
+    cache: Arc<Mutex<Cache>>,
+
     store: Option<Store>,
+    sources: Vec<Source>,
+    source: usize,
     img: Option<Image>,
-    vol: Option<Arc<Volume>>,
+
+    base: Option<Arc<Volume>>,
+    detail: Option<Arc<Volume>>,
     gen: u64,
-    busy: bool,
+    base_gen: u64,
+    detail_gen: u64,
+    busy_base: bool,
+    busy_detail: bool,
+    /// ROI a detail load is in flight for, the last one asked for, and when it may start.
+    pending: Option<Roi>,
+    last_want: Option<Roi>,
+    due: f64,
+    norm: Option<Vec<(f32, f32)>>,
+
     status: String,
     url: String,
-    level: usize,
+    base_level: usize,
     t: usize,
     playing: bool,
     mode: Mode,
     /// Crosshair position, normalised, in z / y / x order.
     cross: [f32; 3],
     views: [View; 3],
+    placed: [Placed; 3],
+    drag: Drag,
     cam: (f32, f32, f32), // yaw, pitch, distance
     gamma: f32,
     steps: i32,
+    scalebar: bool,
+    shooting: bool,
     backend: String,
     max_3d: usize,
-    /// Quantisation range locked in by the first volume of the current image.
-    norm: Option<Vec<(f32, f32)>>,
 }
 
 impl App {
@@ -77,31 +112,46 @@ impl App {
                 .insert(Resources::new(&rs.device, rs.target_format));
         }
         cc.egui_ctx.set_theme(egui::Theme::Dark);
+        style(&cc.egui_ctx);
         let (tx, rx) = channel();
         #[allow(unused_mut)]
         let mut app = App {
             tx,
             rx,
             progress: Arc::new(AtomicU32::new(0)),
+            cache: Arc::new(Mutex::new(Cache::default())),
             store: None,
+            sources: vec![],
+            source: 0,
             img: None,
-            vol: None,
+            base: None,
+            detail: None,
             gen: 0,
-            busy: false,
+            base_gen: 0,
+            detail_gen: 0,
+            busy_base: false,
+            busy_detail: false,
+            pending: None,
+            last_want: None,
+            due: 0.0,
+            norm: None,
             status: "Open a dataset to start.".into(),
             url: "https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001240.zarr".into(),
-            level: 0,
+            base_level: 0,
             t: 0,
             playing: false,
             mode: Mode::Two,
             cross: [0.5, 0.5, 0.5],
             views: [View::default(); 3],
+            placed: [Placed::default(); 3],
+            drag: Drag::None,
             cam: (0.7, 0.4, 2.5),
             gamma: 1.0,
             steps: 192,
+            scalebar: true,
+            shooting: false,
             backend,
             max_3d,
-            norm: None,
         };
         // deep link: index.html#<store url> opens that dataset straight away
         #[cfg(target_arch = "wasm32")]
@@ -118,61 +168,107 @@ impl App {
         app
     }
 
-    /// Finest level that fits the GPU's 3D texture limit and a ~32 M voxel budget.
-    fn best_level(&self, img: &Image) -> usize {
-        (0..img.levels.len())
-            .find(|&i| {
-                let (x, y, z, c) = (
-                    img.len_of(i, "x"),
-                    img.len_of(i, "y"),
-                    img.len_of(i, "z"),
-                    img.len_of(i, "c"),
-                );
-                x <= self.max_3d
-                    && y <= self.max_3d
-                    && z * c <= self.max_3d
-                    && x * y * z * c <= 32 << 20
-            })
-            .unwrap_or(img.levels.len() - 1)
-    }
+    // ---- loading ---------------------------------------------------------
 
     fn open(&mut self, store: Store, ctx: &egui::Context) {
         self.status = format!("Reading {}…", store.name());
         self.store = Some(store.clone());
         self.img = None;
-        self.vol = None;
+        self.base = None;
+        self.detail = None;
         self.norm = None;
-        self.busy = true;
+        self.sources = vec![];
+        self.source = 0;
+        self.cache.lock().unwrap().clear();
+        self.busy_base = true;
         let (tx, ctx) = (self.tx.clone(), ctx.clone());
         spawn(async move {
-            let r = ngff::load_image(&store).await;
+            let r = ngff::discover(&store).await;
+            let _ = tx.send(Msg::Sources(Box::new(r)));
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_source(&mut self, ctx: &egui::Context) {
+        let (Some(store), Some(src)) = (self.store.clone(), self.sources.get(self.source).cloned())
+        else {
+            return;
+        };
+        self.img = None;
+        self.base = None;
+        self.detail = None;
+        self.norm = None;
+        self.busy_base = true;
+        let (tx, ctx) = (self.tx.clone(), ctx.clone());
+        spawn(async move {
+            let r = ngff::load_image(&store, &src.path).await;
             let _ = tx.send(Msg::Image(Box::new(r)));
             ctx.request_repaint();
         });
     }
 
-    fn load_volume(&mut self, ctx: &egui::Context) {
+    fn fits(&self, d: [usize; 3], nc: usize) -> bool {
+        d[0] <= self.max_3d
+            && d[1] <= self.max_3d
+            && d[2] * nc <= self.max_3d
+            && d[0] * d[1] * d[2] * nc <= 48 << 20
+    }
+
+    fn request(&mut self, roi: Roi, detail: bool, ctx: &egui::Context) {
         let (Some(store), Some(img)) = (self.store.clone(), self.img.clone()) else {
             return;
         };
-        self.busy = true;
+        if detail {
+            self.busy_detail = true;
+            self.pending = Some(roi);
+        } else {
+            self.busy_base = true;
+        }
         self.progress.store(0, Ordering::Relaxed);
-        let (tx, ctx, p) = (self.tx.clone(), ctx.clone(), self.progress.clone());
-        let (level, t) = (self.level, self.t);
-        let norm = self.norm.clone();
+        let (tx, ctx2, p) = (self.tx.clone(), ctx.clone(), self.progress.clone());
+        let (cache, norm) = (self.cache.clone(), self.norm.clone());
         spawn(async move {
-            let r = ngff::load_volume(&store, &img, level, t, norm.as_deref(), &p).await;
-            let _ = tx.send(Msg::Volume(Box::new(r)));
-            ctx.request_repaint();
+            let r = ngff::load_roi(&store, &img, roi, norm.as_deref(), &cache, &p).await;
+            let m = if detail {
+                Msg::Detail(Box::new(r))
+            } else {
+                Msg::Base(Box::new(r))
+            };
+            let _ = tx.send(m);
+            ctx2.request_repaint();
         });
+    }
+
+    fn load_base(&mut self, ctx: &egui::Context) {
+        let Some(img) = self.img.clone() else { return };
+        let roi = Roi {
+            level: self.base_level,
+            t: self.t,
+            origin: [0; 3],
+            size: img.dims(self.base_level),
+        };
+        self.detail = None;
+        self.pending = None;
+        self.request(roi, false, ctx);
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
             match m {
                 Msg::Store(s) => self.open(s, ctx),
+                Msg::Sources(r) => match *r {
+                    Ok(list) => {
+                        self.sources = list;
+                        self.open_source(ctx);
+                    }
+                    Err(e) => {
+                        self.busy_base = false;
+                        self.status = format!("Error: {e}");
+                    }
+                },
                 Msg::Image(r) => match *r {
                     Ok(img) => {
+                        let v = img.voxel(0);
                         self.status = format!(
                             "{} · {} level(s) · axes {} · voxel {:.3}×{:.3}×{:.3} {}",
                             if img.name.is_empty() {
@@ -182,54 +278,72 @@ impl App {
                             },
                             img.levels.len(),
                             img.axes.join(""),
-                            img.voxel(0)[2],
-                            img.voxel(0)[1],
-                            img.voxel(0)[0],
-                            img.unit(),
+                            v[2],
+                            v[1],
+                            v[0],
+                            unit(&img.unit()),
                         );
-                        self.level = self.best_level(&img);
+                        // the coarsest level is the whole-image context texture
+                        self.base_level = img.levels.len() - 1;
+                        let nc = img.channels.len().max(1);
+                        if !self.fits(img.dims(self.base_level), nc) {
+                            self.busy_base = false;
+                            self.status = format!(
+                                "{} — coarsest level is too big for this GPU.",
+                                self.status
+                            );
+                            self.img = Some(img);
+                            continue;
+                        }
                         self.t = 0;
-                        self.mode = if img.len_of(self.level, "z") > 1 {
+                        self.views = [View::default(); 3];
+                        self.cross = [0.5; 3];
+                        self.mode = if img.len_of(0, "z") > 1 {
                             Mode::Ortho
                         } else {
                             Mode::Two
                         };
                         self.img = Some(img);
-                        self.load_volume(ctx);
+                        self.load_base(ctx);
                     }
                     Err(e) => {
-                        self.busy = false;
+                        self.busy_base = false;
                         self.status = format!("Error: {e}");
                     }
                 },
-                Msg::Volume(r) => {
-                    self.busy = false;
+                Msg::Base(r) => {
+                    self.busy_base = false;
                     match *r {
-                        Ok(v)
-                            if v.dims.iter().any(|d| *d > self.max_3d)
-                                || v.dims[2] * v.nc > self.max_3d =>
-                        {
-                            self.status = format!(
-                                "Level {} is {}×{}×{} with {} channels — over this GPU's 3D texture limit of {}. Pick a coarser level.",
-                                self.level, v.dims[0], v.dims[1], v.dims[2], v.nc, self.max_3d
-                            );
-                        }
                         Ok(v) => {
-                            let first = self.norm.is_none();
-                            self.norm = Some(v.range.clone());
-                            if let (true, Some(img)) = (first, self.img.as_mut()) {
-                                for (c, r) in img.channels.iter_mut().zip(&v.range) {
-                                    c.dmin = r.0;
-                                    c.dmax = r.1;
-                                    c.lo = c.lo.clamp(r.0, r.1);
-                                    c.hi = c.hi.clamp(r.0, r.1);
-                                    if c.hi <= c.lo {
-                                        (c.lo, c.hi) = *r;
+                            if self.norm.is_none() {
+                                self.norm = Some(v.range.clone());
+                                if let Some(img) = self.img.as_mut() {
+                                    for (c, r) in img.channels.iter_mut().zip(&v.range) {
+                                        c.dmin = r.0;
+                                        c.dmax = r.1;
+                                        c.lo = c.lo.clamp(r.0, r.1);
+                                        c.hi = c.hi.clamp(r.0, r.1);
+                                        if c.hi <= c.lo {
+                                            (c.lo, c.hi) = *r;
+                                        }
                                     }
                                 }
                             }
                             self.gen += 1;
-                            self.vol = Some(Arc::new(v));
+                            self.base_gen = self.gen;
+                            self.base = Some(Arc::new(v));
+                        }
+                        Err(e) => self.status = format!("Error: {e}"),
+                    }
+                }
+                Msg::Detail(r) => {
+                    self.busy_detail = false;
+                    self.pending = None;
+                    match *r {
+                        Ok(v) => {
+                            self.gen += 1;
+                            self.detail_gen = self.gen;
+                            self.detail = Some(Arc::new(v));
                         }
                         Err(e) => self.status = format!("Error: {e}"),
                     }
@@ -238,40 +352,153 @@ impl App {
         }
     }
 
-    /// Physical extent (x, y, z) of the current volume, in scale units.
-    fn extent(&self) -> [f32; 3] {
-        let (Some(img), Some(v)) = (&self.img, &self.vol) else {
-            return [1.0; 3];
+    // ---- streaming -------------------------------------------------------
+
+    /// Normalised interval of the image each axis needs, given the live viewports.
+    fn visible(&self) -> [[f32; 2]; 3] {
+        let mut r = [[1.0f32, 0.0f32]; 3];
+        let mut add = |ax: usize, a: f32, b: f32| {
+            r[ax][0] = r[ax][0].min(a);
+            r[ax][1] = r[ax][1].max(b);
         };
-        let s = img.voxel(self.level); // z, y, x
-        [
-            v.dims[0] as f32 * s[2],
-            v.dims[1] as f32 * s[1],
-            v.dims[2] as f32 * s[0],
-        ]
+        if self.mode == Mode::Three {
+            return [[0.0, 1.0]; 3];
+        }
+        let axes: &[usize] = if self.mode == Mode::Two {
+            &[0]
+        } else {
+            &[0, 1, 2]
+        };
+        for &a in axes {
+            let p = self.placed[a];
+            if !p.live {
+                continue;
+            }
+            let (h, v) = match a {
+                0 => (0, 1),
+                1 => (0, 2),
+                _ => (1, 2),
+            };
+            add(h, p.off[0], p.off[0] + p.scale[0]);
+            add(v, p.off[1], p.off[1] + p.scale[1]);
+            let n = [2, 1, 0][a]; // slice normal in x/y/z terms
+            add(n, self.cross[a], self.cross[a]);
+        }
+        for a in 0..3 {
+            if r[a][0] > r[a][1] {
+                r[a] = [0.0, 1.0];
+            }
+            let pad = (r[a][1] - r[a][0]) * 0.1;
+            r[a] = [(r[a][0] - pad).max(0.0), (r[a][1] + pad).min(1.0)];
+        }
+        r
     }
+
+    /// The region and level the current view wants loaded at full detail.
+    fn desired(&self) -> Option<Roi> {
+        let img = self.img.as_ref()?;
+        let nc = img.channels.len().max(1);
+        let vis = self.visible();
+        // finest level still at or below one texel per screen pixel
+        let upp = (0..3)
+            .filter(|a| self.placed[*a].live)
+            .map(|a| self.placed[a].upp)
+            .fold(f32::INFINITY, f32::min);
+        let mut level = 0;
+        if upp.is_finite() {
+            level = (0..img.levels.len())
+                .rev()
+                .find(|&l| img.voxel(l)[2] <= upp)
+                .unwrap_or(0);
+        }
+        loop {
+            let dims = img.dims(level);
+            let cs = &img.levels[level].array.chunks;
+            let cd = |name: &str| img.axis(name).map_or(1, |i| cs[i].max(1));
+            let chunk = [cd("x"), cd("y"), cd("z")];
+            let mut origin = [0usize; 3];
+            let mut size = [0usize; 3];
+            for a in 0..3 {
+                // lo must stay a valid index: the crosshair can sit exactly on 1.0,
+                // and `clamp` panics when its bounds cross
+                let lo = ((vis[a][0] * dims[a] as f32).max(0.0) as usize).min(dims[a] - 1);
+                let hi = ((vis[a][1] * dims[a] as f32).ceil() as usize).clamp(lo + 1, dims[a]);
+                let o = lo / chunk[a] * chunk[a];
+                origin[a] = o;
+                size[a] = (hi.div_ceil(chunk[a]) * chunk[a]).min(dims[a]) - o;
+            }
+            if self.fits(size, nc) {
+                return Some(Roi {
+                    level,
+                    t: self.t,
+                    origin,
+                    size,
+                });
+            }
+            if level + 1 >= img.levels.len() {
+                return None;
+            }
+            level += 1;
+        }
+    }
+
+    /// Kicks off a detail load when the view has settled on a new region.
+    fn stream(&mut self, ctx: &egui::Context) {
+        if self.busy_base || self.img.is_none() || self.base.is_none() {
+            return;
+        }
+        let Some(want) = self.desired() else { return };
+        // nothing to add when the overview already is the finest view
+        if self.base.as_ref().is_some_and(|b| b.roi == want) {
+            self.detail = None;
+            self.last_want = Some(want);
+            return;
+        }
+        let have = self.detail.as_ref().map(|v| v.roi);
+        if have == Some(want) || self.pending == Some(want) {
+            return;
+        }
+        let now = ctx.input(|i| i.time);
+        // debounce: a drag moves the target every frame, so wait for it to settle
+        if self.last_want != Some(want) {
+            self.last_want = Some(want);
+            self.due = now + 0.25;
+        }
+        ctx.request_repaint_after(std::time::Duration::from_millis(120));
+        if self.busy_detail || now < self.due {
+            return;
+        }
+        self.request(want, true, ctx);
+    }
+
+    // ---- drawing ---------------------------------------------------------
 
     fn base_uni(&self) -> Uni {
         let mut u = Uni {
-            dims: [1.0, 1.0, 1.0, self.gamma],
+            base: [1.0, 1.0, 1.0, self.gamma],
             ..Default::default()
         };
-        if let Some(v) = &self.vol {
-            u.dims = [
-                v.dims[0] as f32,
-                v.dims[1] as f32,
-                v.dims[2] as f32,
-                self.gamma,
-            ];
+        let Some(img) = &self.img else { return u };
+        if let Some(v) = &self.base {
+            let d = v.roi.size;
+            u.base = [d[0] as f32, d[1] as f32, d[2] as f32, self.gamma];
             u.p0[2] = v.nc as f32;
         }
+        if let Some(v) = &self.detail {
+            let (o, s, l) = (v.roi.origin, v.roi.size, v.level_dims);
+            u.det = [s[0] as f32, s[1] as f32, s[2] as f32, 1.0];
+            for a in 0..3 {
+                u.dmin[a] = o[a] as f32 / l[a] as f32;
+                u.dmax[a] = (o[a] + s[a]) as f32 / l[a] as f32;
+            }
+        }
         u.p0[3] = self.steps as f32;
-        if let (Some(img), Some(v)) = (&self.img, &self.vol) {
+        if let (Some(v), Some(norm)) = (&self.base, &self.norm) {
             for (i, c) in img.channels.iter().enumerate().take(v.nc) {
-                let (lo, hi) = v.range[i];
+                let (lo, hi) = norm[i];
                 let n = |x: f32| ((x - lo) / (hi - lo).max(1e-9)).clamp(0.0, 1.0);
                 u.color[i] = [c.color[0], c.color[1], c.color[2], c.on as u8 as f32];
-                u.win[i] = [n(c.lo), n(c.hi), 0.0, 0.0];
+                u.win[i] = [n(c.lo), n(c.hi), c.cmap as u8 as f32, 0.0];
             }
         }
         u
@@ -280,91 +507,148 @@ impl App {
     /// One slice viewport. `axis`: 0 = z-normal (xy), 1 = y-normal (xz), 2 = x-normal (yz).
     fn slice(&mut self, ui: &mut egui::Ui, axis: usize, size: Vec2) {
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::click_and_drag());
-        if self.vol.is_none() || rect.width() < 1.0 || rect.height() < 1.0 {
+        if self.base.is_none() || rect.width() < 2.0 || rect.height() < 2.0 {
             return;
         }
-        let e = self.extent();
+        let img = self.img.as_ref().unwrap();
+        let e = img.extent(0);
         let (w, h) = match axis {
             0 => (e[0], e[1]),
             1 => (e[0], e[2]),
             _ => (e[1], e[2]),
         };
         let (rw, rh) = (rect.width(), rect.height());
-        let v = &mut self.views[axis];
         if resp.hovered() {
             let sc = ui.input(|i| i.smooth_scroll_delta.y);
             if sc != 0.0 {
-                v.zoom = (v.zoom * (sc * 0.002).exp()).clamp(0.1, 200.0);
+                let old = self.views[axis].zoom;
+                let new = (old * (sc * 0.002).exp()).clamp(1.0, 500.0);
+                // keep whatever is under the cursor under the cursor
+                if let Some(p) = resp.hover_pos() {
+                    let f = [
+                        (p.x - rect.left()) / rw - 0.5,
+                        (p.y - rect.top()) / rh - 0.5,
+                    ];
+                    let k = 1.0 - old / new;
+                    let sc0 = [
+                        rw * (w / rw).max(h / rh) / old / w,
+                        rh * (w / rw).max(h / rh) / old / h,
+                    ];
+                    let v = &mut self.views[axis];
+                    v.c[0] += f[0] * sc0[0] * k;
+                    v.c[1] += f[1] * sc0[1] * k;
+                }
+                // the ortho panels share one zoom: otherwise the streamed region only
+                // shrinks along two axes and stays as expensive as the whole volume
+                if self.mode == Mode::Ortho {
+                    for v in &mut self.views {
+                        v.zoom = new;
+                    }
+                } else {
+                    self.views[axis].zoom = new;
+                }
             }
         }
         // units-per-pixel that fits the plane, then the zoom on top
-        let upp = (w / rw).max(h / rh) / v.zoom;
-        if resp.dragged() {
-            let d = resp.drag_delta();
-            v.c[0] -= d.x * upp / w.max(1e-6);
-            v.c[1] -= d.y * upp / h.max(1e-6);
-        }
+        let upp = (w / rw).max(h / rh) / self.views[axis].zoom;
         let scale = [rw * upp / w.max(1e-6), rh * upp / h.max(1e-6)];
-        let off = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
-
-        if resp.clicked() {
-            if let Some(p) = resp.interact_pointer_pos() {
-                let q = [
-                    off[0] + (p.x - rect.left()) / rw * scale[0],
-                    off[1] + (p.y - rect.top()) / rh * scale[1],
-                ];
-                // map the in-plane click back onto the two crosshair axes (z, y, x)
-                let (a, b) = match axis {
-                    0 => (2, 1),
-                    1 => (2, 0),
-                    _ => (1, 0),
-                };
-                self.cross[a] = q[0].clamp(0.0, 1.0);
-                self.cross[b] = q[1].clamp(0.0, 1.0);
-            }
-        }
-
-        let mut u = self.base_uni();
-        u.p0[0] = axis as f32;
-        u.p0[1] = self.cross[axis];
-        u.p1 = [off[0], off[1], scale[0], scale[1]];
-        let slot = axis as u64;
-        ui.painter().add(egui_wgpu::Callback::new_paint_callback(
-            rect,
-            Draw {
-                slot,
-                uni: u,
-                volume: self.vol.clone().map(|v| (self.gen, v)),
-            },
-        ));
-        // crosshair for the two in-plane axes
         let (ha, va) = match axis {
             0 => (2, 1),
             1 => (2, 0),
             _ => (1, 0),
         };
-        let stroke = egui::Stroke::new(1.0_f32, Color32::from_gray(120));
-        let x = rect.left() + (self.cross[ha] - off[0]) / scale[0] * rw;
-        let y = rect.top() + (self.cross[va] - off[1]) / scale[1] * rh;
-        if rect.x_range().contains(x) {
-            ui.painter().vline(x, rect.y_range(), stroke);
+
+        let plane = |p: egui::Pos2, off: [f32; 2]| {
+            [
+                off[0] + (p.x - rect.left()) / rw * scale[0],
+                off[1] + (p.y - rect.top()) / rh * scale[1],
+            ]
+        };
+        let v = &mut self.views[axis];
+        let off0 = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
+
+        if resp.drag_started() {
+            let near = resp.interact_pointer_pos().is_some_and(|p| {
+                let q = plane(p, off0);
+                self.mode == Mode::Ortho
+                    && ((q[0] - self.cross[ha]).abs() / scale[0] * rw < 14.0
+                        || (q[1] - self.cross[va]).abs() / scale[1] * rh < 14.0)
+            });
+            self.drag = if near { Drag::Cross } else { Drag::Pan };
         }
-        if rect.y_range().contains(y) {
-            ui.painter().hline(rect.x_range(), y, stroke);
+        if resp.drag_stopped() {
+            self.drag = Drag::None;
         }
-        let label = ["XY", "XZ", "YZ"][axis];
+        if resp.dragged() && self.drag == Drag::Pan {
+            let d = resp.drag_delta();
+            let v = &mut self.views[axis];
+            v.c[0] -= d.x * upp / w.max(1e-6);
+            v.c[1] -= d.y * upp / h.max(1e-6);
+        }
+        let v = self.views[axis];
+        let off = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
+
+        let moving = (resp.dragged() && self.drag == Drag::Cross) || resp.clicked();
+        if moving && self.mode == Mode::Ortho {
+            if let Some(p) = resp.interact_pointer_pos() {
+                let q = plane(p, off);
+                self.cross[ha] = q[0].clamp(0.0, 1.0);
+                self.cross[va] = q[1].clamp(0.0, 1.0);
+            }
+        }
+        self.placed[axis] = Placed {
+            upp,
+            off,
+            scale,
+            live: true,
+        };
+
+        let mut u = self.base_uni();
+        u.p0[0] = axis as f32;
+        u.p0[1] = self.cross[axis];
+        u.p1 = [off[0], off[1], scale[0], scale[1]];
+        ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+            rect,
+            Draw {
+                slot: axis as u64,
+                uni: u,
+                base: self.base.clone().map(|v| (self.base_gen, v)),
+                detail: self.detail.clone().map(|v| (self.detail_gen, v)),
+            },
+        ));
+
+        if self.mode == Mode::Ortho {
+            let stroke =
+                egui::Stroke::new(1.0_f32, Color32::from_rgba_unmultiplied(255, 255, 255, 90));
+            let x = rect.left() + (self.cross[ha] - off[0]) / scale[0] * rw;
+            let y = rect.top() + (self.cross[va] - off[1]) / scale[1] * rh;
+            if rect.x_range().contains(x) {
+                ui.painter().vline(x, rect.y_range(), stroke);
+            }
+            if rect.y_range().contains(y) {
+                ui.painter().hline(rect.x_range(), y, stroke);
+            }
+        }
+        let unit = unit(&self.img.as_ref().unwrap().unit());
+        if self.scalebar {
+            scalebar(ui, rect, upp, &unit);
+        }
         ui.painter().text(
-            rect.left_top() + Vec2::new(6.0, 4.0),
+            rect.left_top() + Vec2::new(8.0, 6.0),
             egui::Align2::LEFT_TOP,
-            format!("{label}  ×{:.1}", self.views[axis].zoom),
-            egui::FontId::monospace(11.0),
-            Color32::from_gray(180),
+            format!(
+                "{}  ×{:.1}",
+                ["XY", "XZ", "YZ"][axis],
+                self.views[axis].zoom
+            ),
+            egui::FontId::monospace(12.0),
+            Color32::from_gray(190),
         );
     }
 
     fn volume_view(&mut self, ui: &mut egui::Ui, size: Vec2) {
         let (rect, resp) = ui.allocate_exact_size(size, egui::Sense::drag());
-        if self.vol.is_none() || rect.width() < 1.0 {
+        if self.base.is_none() || rect.width() < 2.0 {
             return;
         }
         if resp.dragged() {
@@ -376,7 +660,7 @@ impl App {
             let sc = ui.input(|i| i.smooth_scroll_delta.y);
             self.cam.2 = (self.cam.2 * (-sc * 0.002).exp()).clamp(0.6, 20.0);
         }
-        let e = self.extent();
+        let e = self.img.as_ref().unwrap().extent(0);
         let m = e[0].max(e[1]).max(e[2]).max(1e-6);
         let ext = glam::Vec3::new(e[0] / m, e[1] / m, e[2] / m);
         let (yaw, pitch, dist) = self.cam;
@@ -400,29 +684,33 @@ impl App {
             Draw {
                 slot: 3,
                 uni: u,
-                volume: self.vol.clone().map(|v| (self.gen, v)),
+                base: self.base.clone().map(|v| (self.base_gen, v)),
+                detail: self.detail.clone().map(|v| (self.detail_gen, v)),
             },
         ));
         ui.painter().text(
-            rect.left_top() + Vec2::new(6.0, 4.0),
+            rect.left_top() + Vec2::new(8.0, 6.0),
             egui::Align2::LEFT_TOP,
             "3D MIP — drag to orbit, scroll to zoom",
-            egui::FontId::monospace(11.0),
-            Color32::from_gray(180),
+            egui::FontId::monospace(12.0),
+            Color32::from_gray(190),
         );
     }
 
+    // ---- panel -----------------------------------------------------------
+
     fn side_panel(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.add_space(4.0);
         ui.heading("OME-NGFF viewer");
         ui.label(
             RichText::new(&self.backend)
                 .small()
-                .color(Color32::from_gray(150)),
+                .color(Color32::from_gray(140)),
         );
         compat_note(ui);
         ui.separator();
 
-        ui.label("Remote store (http/s3 https URL)");
+        ui.label("Remote store (http/s3 URL)");
         ui.add(egui::TextEdit::singleline(&mut self.url).desired_width(f32::INFINITY));
         ui.horizontal(|ui| {
             if ui.button("Open remote").clicked() && !self.url.is_empty() {
@@ -431,68 +719,68 @@ impl App {
             }
             open_local_button(ui, &self.tx, ctx);
         });
-        ui.separator();
+        ui.add_space(2.0);
         ui.label(RichText::new(&self.status).small());
-        if self.busy {
+        if self.busy_base || self.busy_detail {
             let p = self.progress.load(Ordering::Relaxed) as f32 / 100.0;
-            ui.add(
-                egui::ProgressBar::new(p)
-                    .desired_height(6.0)
-                    .show_percentage(),
-            );
+            let label = if self.busy_base {
+                "loading"
+            } else {
+                "streaming"
+            };
+            ui.add(egui::ProgressBar::new(p).desired_height(6.0).text(label));
+        }
+        ui.separator();
+
+        if self.sources.len() > 1 {
+            ui.horizontal(|ui| {
+                ui.label("Image");
+                let old = self.source;
+                egui::ComboBox::from_id_salt("src")
+                    .width(150.0)
+                    .selected_text(self.sources[self.source].label.clone())
+                    .show_ui(ui, |ui| {
+                        for (i, s) in self.sources.iter().enumerate() {
+                            ui.selectable_value(&mut self.source, i, &s.label);
+                        }
+                    });
+                if old != self.source {
+                    self.open_source(ctx);
+                }
+            });
         }
 
         let Some(img) = self.img.clone() else { return };
-        ui.separator();
-
         let mut reload = false;
-        if img.levels.len() > 1 {
-            ui.horizontal(|ui| {
-                ui.label("Level");
-                let old = self.level;
-                egui::ComboBox::from_id_salt("lvl")
-                    .selected_text(format!(
-                        "{} ({}px)",
-                        self.level,
-                        img.len_of(self.level, "x")
-                    ))
-                    .show_ui(ui, |ui| {
-                        for i in 0..img.levels.len() {
-                            ui.selectable_value(
-                                &mut self.level,
-                                i,
-                                format!("{i} — {}×{}", img.len_of(i, "x"), img.len_of(i, "y")),
-                            );
-                        }
-                    });
-                reload |= old != self.level;
-            });
-        }
 
         ui.horizontal(|ui| {
             ui.selectable_value(&mut self.mode, Mode::Two, "2D");
             ui.selectable_value(&mut self.mode, Mode::Ortho, "Ortho");
             ui.selectable_value(&mut self.mode, Mode::Three, "3D");
+            ui.separator();
+            ui.checkbox(&mut self.scalebar, "scale");
+            if ui
+                .button("⤓ png")
+                .on_hover_text("Save a screenshot")
+                .clicked()
+            {
+                self.shooting = true;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+            }
         });
 
-        let nz = img.len_of(self.level, "z");
-        if nz > 1 {
-            let mut z = (self.cross[0] * nz as f32)
-                .floor()
-                .clamp(0.0, nz as f32 - 1.0);
+        let nz = img.len_of(0, "z"); // level 0 so every plane is reachable
+        if nz > 1 && self.mode != Mode::Three {
+            let mut z = ((self.cross[0] * nz as f32) as usize).min(nz - 1);
             if ui
-                .add(
-                    egui::Slider::new(&mut z, 0.0..=(nz - 1) as f32)
-                        .text("z")
-                        .step_by(1.0),
-                )
+                .add(egui::Slider::new(&mut z, 0..=nz - 1).text("z"))
                 .changed()
             {
-                self.cross[0] = (z + 0.5) / nz as f32;
+                self.cross[0] = (z as f32 + 0.5) / nz as f32;
             }
         }
 
-        let nt = img.len_of(self.level, "t");
+        let nt = img.len_of(0, "t");
         if nt > 1 {
             ui.horizontal(|ui| {
                 let mut t = self.t;
@@ -507,70 +795,238 @@ impl App {
                     self.playing = !self.playing;
                 }
             });
-            if self.playing && !self.busy {
+            // gated on the overview only: a detail load in flight must not stall playback
+            if self.playing && !self.busy_base {
                 self.t = (self.t + 1) % nt;
                 reload = true;
                 ctx.request_repaint();
             }
         }
 
-        ui.separator();
         ui.horizontal(|ui| {
-            ui.label("Gamma");
+            ui.label("γ");
             ui.add(egui::Slider::new(&mut self.gamma, 0.2..=3.0).logarithmic(true));
         });
         if self.mode == Mode::Three {
             ui.horizontal(|ui| {
-                ui.label("Steps");
+                ui.label("steps");
                 ui.add(egui::Slider::new(&mut self.steps, 32..=512));
             });
         }
 
         ui.separator();
+        let show = |r: Roi| {
+            format!(
+                "L{} · {}×{}×{} at ({}, {}, {})",
+                r.level, r.size[0], r.size[1], r.size[2], r.origin[0], r.origin[1], r.origin[2]
+            )
+        };
+        ui.label(
+            RichText::new(
+                match (self.detail.as_ref().map(|v| v.roi), self.desired()) {
+                    (Some(d), Some(w)) if d != w => format!("detail {} -> {}", show(d), show(w)),
+                    (Some(d), _) => format!("detail {}", show(d)),
+                    (None, Some(w)) => {
+                        format!("overview: level {} -> {}", self.base_level, show(w))
+                    }
+                    _ => format!("overview: level {}", self.base_level),
+                },
+            )
+            .small()
+            .color(Color32::from_gray(130)),
+        );
+
+        ui.separator();
         ui.label(RichText::new("Channels").strong());
-        let nc = self.vol.as_ref().map_or(img.channels.len(), |v| v.nc);
-        egui::ScrollArea::vertical().show(ui, |ui| {
-            let Some(im) = &mut self.img else { return };
-            for c in im.channels.iter_mut().take(nc) {
-                channel_ui(ui, c);
+        let nc = self.base.as_ref().map_or(img.channels.len(), |v| v.nc);
+        if let Some(im) = &mut self.img {
+            for (i, c) in im.channels.iter_mut().take(nc).enumerate() {
+                channel_ui(ui, i, c);
             }
-        });
+        }
 
         if reload {
-            self.load_volume(ctx);
+            self.load_base(ctx);
         }
     }
 }
 
-fn channel_ui(ui: &mut egui::Ui, c: &mut Channel) {
+// ---- widgets -------------------------------------------------------------
+
+fn style(ctx: &egui::Context) {
+    use egui::{FontFamily::Proportional, FontId, TextStyle::*};
+    let mut s = (*ctx.style()).clone();
+    s.text_styles = [
+        (Heading, FontId::new(19.0, Proportional)),
+        (Body, FontId::new(14.5, Proportional)),
+        (Button, FontId::new(14.5, Proportional)),
+        (Small, FontId::new(12.0, Proportional)),
+        (Monospace, FontId::new(13.0, egui::FontFamily::Monospace)),
+    ]
+    .into();
+    s.spacing.item_spacing = Vec2::new(8.0, 6.0);
+    s.spacing.slider_width = 150.0;
+    s.spacing.button_padding = Vec2::new(8.0, 4.0);
+    s.spacing.interact_size.y = 22.0;
+    ctx.set_style(s);
+}
+
+fn channel_ui(ui: &mut egui::Ui, i: usize, c: &mut Channel) {
     ui.horizontal(|ui| {
         ui.checkbox(&mut c.on, "");
-        ui.color_edit_button_rgb(&mut c.color);
+        if c.cmap == Cmap::Solid {
+            ui.color_edit_button_rgb(&mut c.color);
+        }
+        egui::ComboBox::from_id_salt(("cmap", i))
+            .width(78.0)
+            .selected_text(c.cmap.name())
+            .show_ui(ui, |ui| {
+                for m in Cmap::ALL {
+                    ui.selectable_value(&mut c.cmap, m, m.name());
+                }
+            });
         ui.label(RichText::new(&c.label).small());
     });
     let (a, b) = (c.dmin, c.dmax.max(c.dmin + 1e-6));
-    ui.add(
-        egui::Slider::new(&mut c.lo, a..=b)
-            .text("lo")
-            .custom_formatter(|v, _| fmt(v)),
-    );
-    ui.add(
-        egui::Slider::new(&mut c.hi, a..=b)
-            .text("hi")
-            .custom_formatter(|v, _| fmt(v)),
-    );
-    if c.hi < c.lo {
-        c.hi = c.lo;
-    }
-    ui.add_space(4.0);
+    range_slider(ui, i, &mut c.lo, &mut c.hi, a, b);
+    ui.add_space(6.0);
 }
 
-fn fmt(v: f64) -> String {
+/// Two-handle range slider: one track, one widget, `lo` and `hi` clamped in order.
+fn range_slider(ui: &mut egui::Ui, id: usize, lo: &mut f32, hi: &mut f32, min: f32, max: f32) {
+    let w = ui.available_width().min(280.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), egui::Sense::click_and_drag());
+    let mid = rect.top() + 9.0;
+    let track = egui::Rect::from_min_max(
+        egui::pos2(rect.left() + 7.0, mid - 3.0),
+        egui::pos2(rect.right() - 7.0, mid + 3.0),
+    );
+    let span = (max - min).max(1e-9);
+    let at = |v: f32| track.left() + (v - min) / span * track.width();
+    let val = |x: f32| min + ((x - track.left()) / track.width()).clamp(0.0, 1.0) * span;
+
+    let key = egui::Id::new(("rs", id));
+    if resp.drag_started() || resp.clicked() {
+        if let Some(p) = resp.interact_pointer_pos() {
+            let pick = ((p.x - at(*lo)).abs() > (p.x - at(*hi)).abs()) as u8;
+            ui.data_mut(|d| d.insert_temp(key, pick));
+        }
+    }
+    if (resp.dragged() || resp.clicked()) && resp.interact_pointer_pos().is_some() {
+        let x = resp.interact_pointer_pos().unwrap().x;
+        if ui.data(|d| d.get_temp::<u8>(key)).unwrap_or(0) == 0 {
+            *lo = val(x).min(*hi);
+        } else {
+            *hi = val(x).max(*lo);
+        }
+    }
+
+    let p = ui.painter();
+    let vis = ui.visuals();
+    p.rect_filled(track, 3.0, vis.widgets.inactive.bg_fill);
+    p.rect_filled(
+        egui::Rect::from_min_max(
+            egui::pos2(at(*lo), track.top()),
+            egui::pos2(at(*hi), track.bottom()),
+        ),
+        3.0,
+        vis.selection.bg_fill,
+    );
+    for v in [*lo, *hi] {
+        p.circle_filled(
+            egui::pos2(at(v), track.center().y),
+            6.0,
+            vis.widgets.active.fg_stroke.color,
+        );
+    }
+    p.text(
+        egui::pos2(rect.center().x, rect.bottom() - 1.0),
+        egui::Align2::CENTER_BOTTOM,
+        format!("{}  –  {}", fmt(*lo), fmt(*hi)),
+        egui::FontId::proportional(11.5),
+        Color32::from_gray(155),
+    );
+}
+
+fn fmt(v: f32) -> String {
+    let v = v as f64;
     if v != 0.0 && (v.abs() < 0.01 || v.abs() >= 1e5) {
         format!("{v:.2e}")
+    } else if v.fract() == 0.0 {
+        format!("{v:.0}")
     } else {
-        format!("{v:.3}")
+        format!("{v:.2}")
     }
+}
+
+fn unit(u: &str) -> String {
+    match u {
+        "micrometer" | "micron" => "µm",
+        "nanometer" => "nm",
+        "millimeter" => "mm",
+        "centimeter" => "cm",
+        "meter" => "m",
+        "angstrom" => "Å",
+        "picometer" => "pm",
+        "" => "px", // no physical unit declared: the scale is in voxels
+        other => other,
+    }
+    .to_string()
+}
+
+/// Metric prefixes, so a 20000 µm bar reads as 20 mm.
+const LADDER: [(&str, f64); 5] = [
+    ("pm", 1e-12),
+    ("nm", 1e-9),
+    ("µm", 1e-6),
+    ("mm", 1e-3),
+    ("m", 1.0),
+];
+
+fn rescale(v: f64, unit: &str) -> (f64, String) {
+    let Some(base) = LADDER.iter().find(|(n, _)| *n == unit) else {
+        return (v, unit.to_string());
+    };
+    let m = v * base.1;
+    let (n, f) = LADDER
+        .iter()
+        .rev()
+        .find(|(_, f)| m >= *f * 0.999)
+        .unwrap_or(&LADDER[0]);
+    (m / f, n.to_string())
+}
+
+/// Bar of a round physical length, about 110 px long, in the corner of a view.
+fn scalebar(ui: &mut egui::Ui, rect: egui::Rect, upp: f32, unit: &str) {
+    let raw = (110.0 * upp) as f64;
+    if !(raw.is_finite() && raw > 0.0) {
+        return;
+    }
+    let mag = 10f64.powf(raw.log10().floor());
+    let nice = [1.0, 2.0, 5.0, 10.0]
+        .into_iter()
+        .map(|m| m * mag)
+        .min_by(|a, b| (a - raw).abs().partial_cmp(&(b - raw).abs()).unwrap())
+        .unwrap();
+    let px = (nice / upp as f64) as f32;
+    if px < 20.0 || px > rect.width() * 0.8 {
+        return;
+    }
+    let y = rect.bottom() - 18.0;
+    let x0 = rect.left() + 14.0;
+    let p = ui.painter().with_clip_rect(rect);
+    let stroke = egui::Stroke::new(2.5_f32, Color32::WHITE);
+    p.hline(x0..=(x0 + px), y, stroke);
+    p.vline(x0, (y - 4.0)..=(y + 4.0), stroke);
+    p.vline(x0 + px, (y - 4.0)..=(y + 4.0), stroke);
+    let (shown, unit) = rescale(nice, unit);
+    p.text(
+        egui::pos2(x0 + px / 2.0, y - 6.0),
+        egui::Align2::CENTER_BOTTOM,
+        format!("{} {unit}", fmt(shown as f32)),
+        egui::FontId::proportional(12.0),
+        Color32::WHITE,
+    );
 }
 
 fn local_or_http(s: &str) -> Store {
@@ -633,17 +1089,78 @@ fn open_local_button(ui: &mut egui::Ui, _: &Sender<Msg>, _: &egui::Context) {
     ui.label(RichText::new("(native: type a path above)").small());
 }
 
+// ---- screenshot ----------------------------------------------------------
+
+fn save_png(img: &egui::ColorImage) -> Option<Vec<u8>> {
+    let mut out = Vec::new();
+    let mut enc = png::Encoder::new(&mut out, img.width() as u32, img.height() as u32);
+    enc.set_color(png::ColorType::Rgba);
+    enc.set_depth(png::BitDepth::Eight);
+    let bytes: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
+    enc.write_header().ok()?.write_image_data(&bytes).ok()?;
+    Some(out)
+}
+
+#[cfg(target_arch = "wasm32")]
+fn deliver(png: Vec<u8>) -> Option<String> {
+    use wasm_bindgen::JsCast;
+    let doc = web_sys::window()?.document()?;
+    let arr = js_sys::Array::of1(&js_sys::Uint8Array::from(&png[..]).into());
+    let mut opts = web_sys::BlobPropertyBag::new();
+    opts.set_type("image/png");
+    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&arr, &opts).ok()?;
+    let url = web_sys::Url::create_object_url_with_blob(&blob).ok()?;
+    let a: web_sys::HtmlAnchorElement = doc.create_element("a").ok()?.dyn_into().ok()?;
+    a.set_href(&url);
+    a.set_download("ome-ngff-viewer.png");
+    a.click();
+    let _ = web_sys::Url::revoke_object_url(&url);
+    Some("Screenshot downloaded.".into())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn deliver(png: Vec<u8>) -> Option<String> {
+    let p = std::env::current_dir().ok()?.join("screenshot.png");
+    std::fs::write(&p, png).ok()?;
+    Some(format!("Screenshot saved to {}", p.display()))
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
         self.poll(ctx);
+        if self.shooting {
+            let shot = ctx.input(|i| {
+                i.events.iter().find_map(|e| match e {
+                    egui::Event::Screenshot { image, .. } => Some(image.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(image) = shot {
+                self.shooting = false;
+                self.status = save_png(&image)
+                    .and_then(deliver)
+                    .unwrap_or_else(|| "Screenshot failed.".into());
+            }
+        }
+
         egui::SidePanel::left("side")
-            .default_width(280.0)
-            .show(ctx, |ui| self.side_panel(ui, ctx));
+            .default_width(320.0)
+            .width_range(260.0..=520.0)
+            .resizable(true)
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical()
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| self.side_panel(ui, ctx));
+            });
+
+        for p in &mut self.placed {
+            p.live = false;
+        }
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::BLACK))
             .show(ctx, |ui| {
                 let s = ui.available_size();
-                if self.vol.is_none() {
+                if self.base.is_none() {
                     ui.centered_and_justified(|ui| ui.label("no image loaded"));
                     return;
                 }
@@ -659,10 +1176,11 @@ impl eframe::App for App {
                         });
                         ui.horizontal(|ui| {
                             self.slice(ui, 1, h);
-                            self.volume_view(ui, h);
+                            ui.allocate_exact_size(h, egui::Sense::hover());
                         });
                     }
                 }
             });
+        self.stream(ctx);
     }
 }

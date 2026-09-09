@@ -8,11 +8,18 @@ either way. It also builds as a normal desktop app.
 
 ## What it does
 
-* **2D**, **orthoslice** (XY / XZ / YZ + 3D) and **full 3D** (maximum-intensity ray-march) modes
-* Multi-channel additive shading, per-channel colour, contrast window and gamma, all on the GPU
+* **2D**, **orthoslice** (XY / XZ / YZ, draggable crosshair) and **full 3D** (maximum-intensity ray-march) modes
+* **Streaming multiscale**: the coarsest level is loaded as an always-present overview, and the
+  region you are looking at is refetched at the finest level that fits, swapping in as you pan and
+  zoom. Chunks are cached, fetched 16 at a time, and requests are debounced.
+* Multi-channel shading on the GPU: per-channel colour or a scientific colormap
+  (gray, viridis, plasma, inferno, magma), a two-handle contrast range, and gamma
 * Time-lapse playback with a stable brightness across frames
+* Scale bar in physical units, and a one-click PNG screenshot
 * **Local folders** through the File System Access API (Chrome/Edge), **remote stores** over HTTP(S)
-* Zarr v2 (`.zarray`/`.zattrs`) and v3 (`zarr.json`); blosc (zstd/lz4/zlib), gzip, zstd, zlib, raw
+* Plain images, **HCS plates** (well picker) and **bioformats2raw** series containers
+* Zarr v2 (`.zarray`/`.zattrs`) and v3 (`zarr.json`), including the **sharding** codec;
+  blosc (zstd/lz4/zlib, byte- and bit-shuffle), gzip, zstd, zlib, raw
 * OME-NGFF `multiscales` (with resolution levels and physical voxel size) and `omero` channel metadata
 * Reports the graphics backend and browser capabilities in the sidebar
 
@@ -49,9 +56,20 @@ http://localhost:8080/#https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/60
 `cargo test` checks the blosc/bitshuffle decoder and the loader against a real dataset
 (paths in the tests point at the sibling `ome-ngff-holoviews` checkout).
 
+## How streaming works
+
+Two 3D textures are bound at once. `base` holds the whole image at its coarsest level, so
+something is always on screen. `detail` holds the box the viewports currently cover, at the
+finest level that stays under the GPU's 3D texture limit and a 48 M voxel budget; the shader
+samples `detail` wherever it reaches and falls back to `base` elsewhere, so there is never a
+hole. In 2D mode the detail box is a single slab of z, which is what lets it reach full
+resolution on large images; in orthoslice mode it spans all three axes, so the level it can
+afford improves as you zoom in.
+
+All nine v0.5 datasets in the [IDR OME-NGFF sample catalog](https://idr.github.io/ome-ngff-samples/)
+open and render, plain images and plates alike.
+
 ## Known limits
 
-The viewer loads one whole resolution level for the selected timepoint into a single 3D
-texture, and picks the finest level that fits the GPU's 3D texture limit and a 32 M voxel
-budget. There is no tiled streaming, so very large datasets are viewed at a coarser level.
-Sharding and Zarr v2 filters are not implemented; 3D is MIP only.
+Zarr v2 filters are not implemented, 3D is MIP only, and the coarsest pyramid level has to
+fit in a 3D texture (true for anything with a normal pyramid).
