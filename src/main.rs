@@ -9,13 +9,15 @@ mod zarr;
 /// Ask for whatever the adapter actually supports instead.
 fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{wgpu, WgpuSetup, WgpuSetupCreateNew};
-    let mut setup = WgpuSetupCreateNew::default();
-    setup.device_descriptor = std::sync::Arc::new(|a: &wgpu::Adapter| wgpu::DeviceDescriptor {
-        label: Some("ome-ngff-viewer"),
-        required_features: wgpu::Features::empty(),
-        required_limits: a.limits(),
+    let setup = WgpuSetupCreateNew {
+        device_descriptor: std::sync::Arc::new(|a: &wgpu::Adapter| wgpu::DeviceDescriptor {
+            label: Some("ome-ngff-viewer"),
+            required_features: wgpu::Features::empty(),
+            required_limits: a.limits(),
+            ..Default::default()
+        }),
         ..Default::default()
-    });
+    };
     eframe::egui_wgpu::WgpuConfiguration {
         wgpu_setup: WgpuSetup::CreateNew(setup),
         ..Default::default()

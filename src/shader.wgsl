@@ -13,6 +13,7 @@ struct Uni {
   det:    vec4<f32>,  // detail dims xyz, 1 if a detail volume is bound
   dmin:   vec4<f32>,  // detail box lower corner, in 0..1 of the image
   dmax:   vec4<f32>,  // detail box upper corner
+  misc:   vec4<f32>,  // x: overlay opacity, y: 1 when drawn as an overlay
   color:  array<vec4<f32>, 16>,  // rgb + on
   win:    array<vec4<f32>, 16>,  // lo, hi (0..1 of stored range), colormap index, _
 };
@@ -56,6 +57,17 @@ fn poly(t: f32, c0: vec3<f32>, c1: vec3<f32>, c2: vec3<f32>, c3: vec3<f32>,
                vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn hsv(h: f32, s: f32, v: f32) -> vec3<f32> {
+  let k = fract(h + vec3<f32>(0.0, 2.0 / 3.0, 1.0 / 3.0)) * 6.0;
+  return v * mix(vec3<f32>(1.0), clamp(abs(k - 3.0) - 1.0, vec3<f32>(0.0), vec3<f32>(1.0)), s);
+}
+
+// A distinct colour per label id, spread around the wheel by the golden ratio so
+// neighbouring ids never land on neighbouring hues.
+fn label_color(n: i32) -> vec3<f32> {
+  return hsv(fract(f32(n) * 0.6180339887), 0.72, 1.0);
+}
+
 fn colormap(id: i32, t: f32, solid: vec3<f32>) -> vec3<f32> {
   switch (id) {
     case 1: { return vec3<f32>(t); }
@@ -87,24 +99,46 @@ fn colormap(id: i32, t: f32, solid: vec3<f32>) -> vec3<f32> {
   }
 }
 
-fn shade(inten: array<f32, 16>) -> vec3<f32> {
+// Returns the composited colour and how much of the pixel it covers, which is what
+// an overlay blends with.
+fn shade(inten: array<f32, 16>) -> vec4<f32> {
   var v = inten;
   var n_on = 0;
   for (var c = 0; c < nc(); c = c + 1) {
     if (u.color[c].w >= 0.5) { n_on = n_on + 1; }
   }
   var acc = vec3<f32>(0.0);
+  var cov = 0.0;
   for (var c = 0; c < nc(); c = c + 1) {
-    let w = u.win[c];
     if (u.color[c].w < 0.5) { continue; }
+    let w = u.win[c];
+    let id = i32(w.z);
+    if (id == 6) {
+      // labels: the stored byte is the id itself, and 0 is background
+      let n = i32(round(v[c] * 255.0));
+      if (n == 0) { continue; }
+      acc += label_color(n);
+      cov = 1.0;
+      continue;
+    }
     let t = pow(clamp((v[c] - w.x) / max(w.y - w.x, 1e-6), 0.0, 1.0), u.base.w);
-    var rgb = colormap(i32(w.z), t, u.color[c].xyz);
+    var rgb = colormap(id, t, u.color[c].xyz);
     // overlaid colormaps have to fade to black or their floor colour washes out
     // the other channels; on its own a colormap is shown as it really is
-    if (n_on > 1 && i32(w.z) > 1) { rgb = rgb * t; }
+    if (n_on > 1 && id > 1) { rgb = rgb * t; }
     acc += rgb;
+    cov = max(cov, t);
   }
-  return acc;
+  return vec4<f32>(acc, cov);
+}
+
+// Opaque black for a normal pass, fully transparent for an overlay.
+fn empty() -> vec4<f32> {
+  return vec4<f32>(0.0, 0.0, 0.0, 1.0 - u.misc.y);
+}
+
+fn out(s: vec4<f32>) -> vec4<f32> {
+  return vec4<f32>(s.rgb, mix(1.0, s.a * u.misc.x, u.misc.y));
 }
 
 @fragment
@@ -118,9 +152,9 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     if (a == 0) { p = vec3<f32>(q.x, q.y, s); }
     else if (a == 1) { p = vec3<f32>(q.x, s, q.y); }
     else { p = vec3<f32>(s, q.x, q.y); }
-    if (!inside(p)) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+    if (!inside(p)) { return empty(); }
     for (var c = 0; c < nc(); c = c + 1) { inten[c] = fetch(p, c); }
-    return vec4<f32>(shade(inten), 1.0);
+    return out(shade(inten));
   }
 
   // ray-march: unproject two clip-space points to get the eye ray
@@ -134,7 +168,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
   let t2 = (vec3<f32>(1.0) - o) * inv;
   let tn = max(max(min(t1.x, t2.x), min(t1.y, t2.y)), min(t1.z, t2.z));
   let tf = min(min(max(t1.x, t2.x), max(t1.y, t2.y)), max(t1.z, t2.z));
-  if (tf <= max(tn, 0.0)) { return vec4<f32>(0.0, 0.0, 0.0, 1.0); }
+  if (tf <= max(tn, 0.0)) { return empty(); }
 
   let steps = i32(u.p0.w);
   let dt = (tf - max(tn, 0.0)) / f32(steps);
@@ -143,5 +177,5 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     let p = o + d * (max(tn, 0.0) + (f32(i) + 0.5) * dt);
     for (var c = 0; c < nc(); c = c + 1) { inten[c] = max(inten[c], fetch(p, c)); }
   }
-  return vec4<f32>(shade(inten), 1.0);
+  return out(shade(inten));
 }

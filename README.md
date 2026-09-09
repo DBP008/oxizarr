@@ -11,13 +11,18 @@ either way. It also builds as a normal desktop app.
 * **Several images at once**: a top bar lists everything you have open, each with a
   show/hide toggle. Visible images tile the window — one fills it, two split it along
   whichever axis leaves the panes squarest, and the dividers drag. Click a pane and the
-  sidebar switches to that image's controls.
+  sidebar switches to that image's controls. Images of the same size pan and zoom
+  together unless you turn *sync views* off.
+* **Labels**: an image's `labels` group is opened alongside it and pinned on top, each
+  id in its own colour with an opacity slider. Any two images of the same size can be
+  overlaid this way, not just segmentations — pick the host from the Images list.
 * **2D**, **orthoslice** (XY / XZ / YZ, draggable crosshair) and **full 3D** (maximum-intensity ray-march) modes
 * **Streaming multiscale**: the coarsest level is loaded as an always-present overview, and the
   region you are looking at is refetched at the finest level that fits, swapping in as you pan and
   zoom. Chunks are cached, fetched 16 at a time, and requests are debounced.
-* Multi-channel shading on the GPU: per-channel colour or a scientific colormap
-  (gray, viridis, plasma, inferno, magma), a two-handle contrast range, and gamma
+* Multi-channel shading on the GPU: per-channel colour, a scientific colormap
+  (gray, viridis, plasma, inferno, magma) or a label palette, a two-handle contrast
+  range, and gamma
 * Time-lapse playback with a stable brightness across frames
 * Scale bar in physical units, and a one-click PNG screenshot
 * **Local folders** through the File System Access API (Chrome/Edge), **remote stores** over HTTP(S)
@@ -60,7 +65,7 @@ http://localhost:8080/#https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/60
 | --- | --- |
 | `src/codec.rs` | blosc / zstd / gzip / zlib decoders and the blosc (bit)shuffle filters |
 | `src/zarr.rs` | Zarr v2 + v3 array metadata, chunk keys, chunk → `f32` |
-| `src/ngff.rs` | `multiscales` / `omero` parsing and the loader that builds one volume |
+| `src/ngff.rs` | `multiscales` / `omero` / `labels` parsing and the ROI loader |
 | `src/store.rs` | HTTP, File System Access API, and native-filesystem byte sources |
 | `src/render.rs` + `src/shader.wgsl` | one wgpu pipeline: slice view and ray-march |
 | `src/app.rs` | egui UI and viewer state |

@@ -278,7 +278,7 @@ impl Array {
     /// in C order over `self.clipped(ci)`.
     pub fn decode(&self, ci: &[usize], raw: &[u8]) -> Result<Vec<f32>, String> {
         let eff = self.clipped(ci);
-        if eff.is_empty() || eff.iter().any(|n| *n == 0) {
+        if eff.is_empty() || eff.contains(&0) {
             return Ok(vec![]);
         }
         match &self.shard {
@@ -303,8 +303,8 @@ impl Array {
         let mut idx = vec![0usize; rank];
         'v: loop {
             let mut flat = 0usize;
-            for i in 0..rank {
-                flat = flat * self.chunks[i] + idx[i];
+            for (c, i) in self.chunks.iter().zip(&idx) {
+                flat = flat * c + i;
             }
             out.push(self.read_at(bytes, flat, self.chain.big)?);
             for i in (0..rank).rev() {

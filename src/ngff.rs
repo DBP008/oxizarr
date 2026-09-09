@@ -17,19 +17,24 @@ pub enum Cmap {
     Plasma,
     Inferno,
     Magma,
+    /// Segmentation masks: each integer value gets its own colour, 0 is transparent.
+    Labels,
 }
 
 impl Cmap {
-    pub const ALL: [Cmap; 6] = [
+    pub const ALL: [Cmap; 7] = [
         Cmap::Solid,
         Cmap::Gray,
         Cmap::Viridis,
         Cmap::Plasma,
         Cmap::Inferno,
         Cmap::Magma,
+        Cmap::Labels,
     ];
     pub fn name(self) -> &'static str {
-        ["solid", "gray", "viridis", "plasma", "inferno", "magma"][self as usize]
+        [
+            "solid", "gray", "viridis", "plasma", "inferno", "magma", "labels",
+        ][self as usize]
     }
 
     /// A colour that stands for this map in the UI: its midpoint, which is what
@@ -42,6 +47,7 @@ impl Cmap {
             Cmap::Plasma => [0.80, 0.28, 0.47],
             Cmap::Inferno => [0.73, 0.21, 0.33],
             Cmap::Magma => [0.72, 0.21, 0.48],
+            Cmap::Labels => [0.55, 0.80, 0.45],
         })
     }
 }
@@ -75,6 +81,10 @@ pub struct Source {
 #[derive(Clone)]
 pub struct Image {
     pub name: String,
+    /// True for a segmentation mask: values are ids, not intensities.
+    pub is_label: bool,
+    /// Label images attached to this one, as store paths.
+    pub labels: Vec<String>,
     /// Path of this image inside the store; "" when the store root is the image.
     pub prefix: String,
     /// One entry per array axis, lowercased: "t", "c", "z", "y", "x" or a custom name.
@@ -263,6 +273,18 @@ async fn resolve(store: &Store, mut path: String) -> Result<(String, Value), Str
 pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
     let (prefix, attrs) = resolve(store, path.to_string()).await?;
     let ms = &attrs["multiscales"][0];
+    let is_label = attrs.get("image-label").is_some();
+    // an image may carry segmentation masks in a `labels` subgroup
+    let mut labels = Vec::new();
+    if !is_label {
+        if let Some(l) = group_attrs(store, &join(&prefix, "labels")).await {
+            for n in l["labels"].as_array().map(|v| &v[..]).unwrap_or(&[]) {
+                if let Some(n) = n.as_str() {
+                    labels.push(join(&prefix, &format!("labels/{n}")));
+                }
+            }
+        }
+    }
 
     let mut axes: Vec<String> = vec![];
     let mut units: Vec<String> = vec![];
@@ -348,7 +370,7 @@ pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
                     } else {
                         FALLBACK[i % FALLBACK.len()]
                     }),
-                cmap: Cmap::Solid,
+                cmap: if is_label { Cmap::Labels } else { Cmap::Solid },
                 dmin,
                 dmax,
                 lo: w("start", dmin),
@@ -360,6 +382,8 @@ pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
 
     Ok(Image {
         name,
+        is_label,
+        labels,
         prefix,
         axes,
         units,
@@ -413,8 +437,7 @@ pub async fn load_roi(
         .collect();
 
     let mut chunk_ids: Vec<Vec<usize>> = vec![vec![]];
-    for i in 0..rank {
-        let (lo, hi) = want[i];
+    for (i, &(lo, hi)) in want.iter().enumerate() {
         let range: Vec<usize> = (lo / a.chunks[i]..hi.div_ceil(a.chunks[i])).collect();
         chunk_ids = chunk_ids
             .iter()
@@ -497,8 +520,8 @@ pub async fn load_roi(
         }
     }
     for r in &mut range {
-        if !(r.0 < r.1) {
-            *r = (0.0, 1.0);
+        if !r.0.lt(&r.1) {
+            *r = (0.0, 1.0); // empty or all-NaN channel
         }
     }
     if let Some(f) = fixed {
@@ -506,14 +529,20 @@ pub async fn load_roi(
             *r = *f;
         }
     }
-    let data = acc
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let (lo, hi) = range[i / (sx * sy) % nc];
-            (((v - lo) / (hi - lo)).clamp(0.0, 1.0) * 255.0) as u8
-        })
-        .collect();
+    // label ids must survive as ids: wrap them into the byte instead of rescaling,
+    // which is what a random colour table does with them anyway
+    let data: Vec<u8> = if img.is_label {
+        range.iter_mut().for_each(|r| *r = (0.0, 255.0));
+        acc.iter().map(|v| *v as i64 as u8).collect()
+    } else {
+        acc.iter()
+            .enumerate()
+            .map(|(i, v)| {
+                let (lo, hi) = range[i / (sx * sy) % nc];
+                (((v - lo) / (hi - lo)).clamp(0.0, 1.0) * 255.0) as u8
+            })
+            .collect()
+    };
     progress.store(100, Ordering::Relaxed);
     Ok(Volume {
         roi,

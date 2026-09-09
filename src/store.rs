@@ -36,7 +36,7 @@ impl Store {
             Store::Http(base) => {
                 let url = format!("{}/{}", base.trim_end_matches('/'), key);
                 let r = ehttp::fetch_async(ehttp::Request::get(&url)).await.ok()?;
-                r.ok.then(|| r.bytes)
+                r.ok.then_some(r.bytes)
             }
             #[cfg(not(target_arch = "wasm32"))]
             Store::Dir(p) => std::fs::read(p.join(key)).ok(),

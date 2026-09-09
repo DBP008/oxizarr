@@ -47,6 +47,17 @@ struct Placed {
     live: bool,
 }
 
+/// Where and how one viewport was drawn, so an overlay can be painted on top of it
+/// with exactly the same geometry.
+#[derive(Clone, Copy)]
+struct Panel {
+    rect: egui::Rect,
+    p0: [f32; 4],
+    p1: [f32; 4],
+    cam: [f32; 4],
+    inv_vp: [[f32; 4]; 4],
+}
+
 #[derive(PartialEq, Clone, Copy)]
 enum Drag {
     None,
@@ -101,6 +112,10 @@ struct Doc {
     slot_base: u64,
     /// True until the first image loads, when the mode is still up for grabs.
     fresh: bool,
+    /// Drawn on top of this image instead of in a pane of its own.
+    overlay_on: Option<u64>,
+    opacity: f32,
+    panels: Vec<Panel>,
 }
 
 impl Doc {
@@ -148,6 +163,9 @@ impl Doc {
             steps: 192,
             slot_base: 0,
             fresh: true,
+            overlay_on: None,
+            opacity: 0.6,
+            panels: vec![],
         }
     }
 
@@ -233,7 +251,9 @@ impl Doc {
             v[0],
             unit(&img.unit()),
         );
-        if !img.name.is_empty() {
+        // a label image's own name is usually just "0", and some writers use "/";
+        // in both cases the name we derived from the store is the better one
+        if img.name.chars().any(char::is_alphanumeric) && !img.is_label {
             self.title = img.name.clone();
         }
         // the coarsest level is the whole-image context texture
@@ -307,12 +327,12 @@ impl Doc {
             add(v, p.off[1], p.off[1] + p.scale[1]);
             add([2, 1, 0][a], self.cross[a], self.cross[a]); // the slice normal
         }
-        for a in 0..3 {
-            if r[a][0] > r[a][1] {
-                r[a] = [0.0, 1.0];
+        for e in &mut r {
+            if e[0] > e[1] {
+                *e = [0.0, 1.0];
             }
-            let pad = (r[a][1] - r[a][0]) * 0.1;
-            r[a] = [(r[a][0] - pad).max(0.0), (r[a][1] + pad).min(1.0)];
+            let pad = (e[1] - e[0]) * 0.1;
+            *e = [(e[0] - pad).max(0.0), (e[1] + pad).min(1.0)];
         }
         r
     }
@@ -415,6 +435,12 @@ impl Doc {
             }
         }
         u.p0[3] = self.steps as f32;
+        u.misc = [
+            self.opacity,
+            self.overlay_on.is_some() as u8 as f32,
+            0.0,
+            0.0,
+        ];
         if let (Some(v), Some(norm)) = (&self.base, &self.norm) {
             for (i, c) in img.channels.iter().enumerate().take(v.nc) {
                 let (lo, hi) = norm[i];
@@ -430,6 +456,7 @@ impl Doc {
         Draw {
             doc: self.id,
             slot: self.slot_base + view,
+            over: self.overlay_on.is_some(),
             uni,
             base: self.base.clone().map(|v| (self.base_gen, v)),
             detail: self.detail.clone().map(|v| (self.detail_gen, v)),
@@ -442,6 +469,7 @@ impl Doc {
         if self.base.is_none() || rect.width() < 2.0 || rect.height() < 2.0 {
             return false;
         }
+        let mut touched = resp.clicked() || resp.dragged();
         let img = self.img.as_ref().unwrap();
         let e = img.extent(0);
         let (w, h) = match axis {
@@ -453,6 +481,7 @@ impl Doc {
         if resp.hovered() {
             let sc = ui.input(|i| i.smooth_scroll_delta.y);
             if sc != 0.0 {
+                touched = true;
                 let old = self.views[axis].zoom;
                 let new = (old * (sc * 0.002).exp()).clamp(1.0, 500.0);
                 // keep whatever is under the cursor under the cursor
@@ -533,6 +562,13 @@ impl Doc {
         u.p0[0] = axis as f32;
         u.p0[1] = self.cross[axis];
         u.p1 = [off[0], off[1], scale[0], scale[1]];
+        self.panels.push(Panel {
+            rect,
+            p0: u.p0,
+            p1: u.p1,
+            cam: u.cam,
+            inv_vp: u.inv_vp,
+        });
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
             self.callback(axis as u64, u),
@@ -564,7 +600,7 @@ impl Doc {
             egui::FontId::monospace(12.0),
             Color32::from_gray(190),
         );
-        resp.clicked() || resp.dragged() || resp.hovered() && resp.is_pointer_button_down_on()
+        touched
     }
 
     fn volume_view(&mut self, ui: &mut egui::Ui, size: Vec2) -> bool {
@@ -577,9 +613,13 @@ impl Doc {
             self.cam.0 -= d.x * 0.01;
             self.cam.1 = (self.cam.1 + d.y * 0.01).clamp(-1.5, 1.5);
         }
+        let mut touched = resp.clicked() || resp.dragged();
         if resp.hovered() {
             let sc = ui.input(|i| i.smooth_scroll_delta.y);
-            self.cam.2 = (self.cam.2 * (-sc * 0.002).exp()).clamp(0.6, 20.0);
+            if sc != 0.0 {
+                touched = true;
+                self.cam.2 = (self.cam.2 * (-sc * 0.002).exp()).clamp(0.6, 20.0);
+            }
         }
         let e = self.img.as_ref().unwrap().extent(0);
         let m = e[0].max(e[1]).max(e[2]).max(1e-6);
@@ -611,7 +651,7 @@ impl Doc {
             egui::FontId::monospace(12.0),
             Color32::from_gray(190),
         );
-        resp.clicked() || resp.dragged()
+        touched
     }
 
     /// Draws this image into `rect`. Returns true if the user touched it.
@@ -625,6 +665,7 @@ impl Doc {
         for p in &mut self.placed {
             p.live = false;
         }
+        self.panels.clear();
         let mut hit = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
             ui.set_clip_rect(rect);
@@ -666,6 +707,30 @@ impl Doc {
             );
         }
         hit
+    }
+
+    /// Paints this image over another one, reusing that image's viewport geometry.
+    fn draw_over(&self, ui: &mut egui::Ui, panels: &[Panel]) {
+        if self.base.is_none() {
+            return;
+        }
+        for (i, p) in panels.iter().enumerate().take(VIEWS as usize) {
+            let mut u = self.uni();
+            u.p0[0] = p.p0[0];
+            u.p0[1] = p.p0[1];
+            u.p1 = p.p1;
+            u.cam = p.cam;
+            u.inv_vp = p.inv_vp;
+            ui.painter().add(egui_wgpu::Callback::new_paint_callback(
+                p.rect,
+                self.callback(i as u64, u),
+            ));
+        }
+    }
+
+    /// Level-0 voxel dimensions, used to decide what can overlay or sync with what.
+    fn dims(&self) -> Option<[usize; 3]> {
+        self.img.as_ref().map(|i| i.dims(0))
     }
 
     // ---- the per-image half of the sidebar -------------------------------
@@ -742,6 +807,12 @@ impl Doc {
         }
         ui.separator();
 
+        if self.overlay_on.is_some() {
+            ui.horizontal(|ui| {
+                ui.label("opacity");
+                ui.add(egui::Slider::new(&mut self.opacity, 0.05..=1.0));
+            });
+        }
         ui.horizontal(|ui| {
             ui.label("gamma");
             ui.add(egui::Slider::new(&mut self.gamma, 0.2..=3.0).logarithmic(true));
@@ -826,6 +897,10 @@ pub struct App {
     url: String,
     show_side: bool,
     scalebar: bool,
+    /// Pan and zoom move together for images of the same size.
+    sync: bool,
+    /// "store#path" of everything already open, so labels are not opened twice.
+    seen: std::collections::HashSet<String>,
     mode: Mode,
     shooting: bool,
     /// Column and row fractions of the tile grid, and the shape they were made for.
@@ -864,6 +939,8 @@ impl App {
             url: "https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001240.zarr".into(),
             show_side: true,
             scalebar: true,
+            sync: true,
+            seen: Default::default(),
             mode: Mode::Ortho,
             shooting: false,
             cols: vec![],
@@ -895,6 +972,23 @@ impl App {
         self.active = self.docs.len() - 1;
     }
 
+    /// Opens a label image and pins it as an overlay on the image it belongs to.
+    fn open_label(&mut self, store: Store, path: String, host: u64, ctx: &egui::Context) {
+        if !self.seen.insert(format!("{}#{path}", store.name())) {
+            return;
+        }
+        self.next_id += 1;
+        let mut doc = Doc::new(self.next_id, store, self.mode, self.tx.clone(), self);
+        doc.title = format!("labels: {}", path.rsplit('/').next().unwrap_or("0"));
+        doc.overlay_on = Some(host);
+        doc.sources = vec![Source {
+            label: "labels".into(),
+            path,
+        }];
+        doc.open_source(ctx);
+        self.docs.push(doc);
+    }
+
     fn poll(&mut self, ctx: &egui::Context) {
         while let Ok(m) = self.rx.try_recv() {
             if let Msg::Open(s) = m {
@@ -910,6 +1004,7 @@ impl App {
             let Some(d) = self.docs.iter_mut().find(|d| d.id == id) else {
                 continue; // the image was closed while loading
             };
+            let mut labels: Vec<(Store, String, u64)> = vec![];
             match m {
                 Msg::Open(_) => unreachable!(),
                 Msg::Sources(_, r) => match *r {
@@ -923,7 +1018,14 @@ impl App {
                     }
                 },
                 Msg::Image(_, r) => match *r {
-                    Ok(img) => d.on_image(img, ctx),
+                    Ok(img) => {
+                        labels = img
+                            .labels
+                            .iter()
+                            .map(|p| (d.store.clone(), p.clone(), id))
+                            .collect();
+                        d.on_image(img, ctx);
+                    }
                     Err(e) => {
                         d.busy_base = false;
                         d.status = format!("Error: {e}");
@@ -951,6 +1053,9 @@ impl App {
                         Err(e) => d.status = format!("Error: {e}"),
                     }
                 }
+            }
+            for (store, path, host) in labels {
+                self.open_label(store, path, host, ctx);
             }
         }
     }
@@ -990,6 +1095,8 @@ impl App {
                         );
                     }
                     ui.checkbox(&mut self.scalebar, "scale bar");
+                    ui.checkbox(&mut self.sync, "sync views")
+                        .on_hover_text("Pan and zoom images of the same size together");
                 });
             });
         });
@@ -1018,15 +1125,20 @@ impl App {
 
         ui.horizontal(|ui| {
             ui.label(RichText::new("MODE:").strong());
-            let mut m = self.docs.get(self.active).map_or(self.mode, |d| d.mode);
+            // an overlay follows its host, so the switches act on the host
+            let target = self.docs.get(self.active).and_then(|d| match d.overlay_on {
+                None => Some(self.active),
+                Some(h) => self.docs.iter().position(|x| x.id == h),
+            });
+            let mut m = target.map_or(self.mode, |i| self.docs[i].mode);
             let before = m;
             ui.selectable_value(&mut m, Mode::Two, "2D");
             ui.selectable_value(&mut m, Mode::Ortho, "Ortho");
             ui.selectable_value(&mut m, Mode::Three, "3D");
             if m != before {
                 self.mode = m; // also the default for the next image opened
-                if let Some(d) = self.docs.get_mut(self.active) {
-                    d.mode = m;
+                if let Some(i) = target {
+                    self.docs[i].mode = m;
                 }
             }
         });
@@ -1036,18 +1148,54 @@ impl App {
         }
         ui.separator();
         ui.label(RichText::new("Images").strong());
+        let dims: Vec<Option<[usize; 3]>> = self.docs.iter().map(|d| d.dims()).collect();
+        let free: Vec<bool> = self.docs.iter().map(|d| d.overlay_on.is_none()).collect();
+        let ids: Vec<u64> = self.docs.iter().map(|d| d.id).collect();
+        let names: Vec<String> = self.docs.iter().map(|d| short(&d.title, 18)).collect();
         let mut close = None;
         let mut activate = None;
-        for (i, d) in self.docs.iter_mut().enumerate() {
+        for i in 0..self.docs.len() {
+            // an image of the same size can be pinned on top of another
+            let hosts: Vec<usize> = (0..self.docs.len())
+                .filter(|&j| j != i && free[j] && dims[j].is_some() && dims[j] == dims[i])
+                .collect();
+            let d = &mut self.docs[i];
             ui.horizontal(|ui| {
+                if d.overlay_on.is_some() {
+                    ui.add_space(14.0);
+                }
                 ui.checkbox(&mut d.visible, "");
                 if ui
-                    .selectable_label(i == self.active, short(&d.title, 24))
+                    .selectable_label(i == self.active, short(&d.title, 20))
                     .on_hover_text(format!("{}\n(click for this image's controls)", d.title))
                     .clicked()
                 {
                     activate = Some(i);
                     d.visible = true;
+                }
+                if !hosts.is_empty() {
+                    let text = match d.overlay_on {
+                        None => "own pane".to_string(),
+                        Some(h) => format!(
+                            "over {}",
+                            ids.iter()
+                                .position(|x| *x == h)
+                                .map_or("?".into(), |j| names[j].clone())
+                        ),
+                    };
+                    egui::ComboBox::from_id_salt(("ov", d.id))
+                        .width(112.0)
+                        .selected_text(text)
+                        .show_ui(ui, |ui| {
+                            ui.selectable_value(&mut d.overlay_on, None, "own pane");
+                            for j in hosts {
+                                ui.selectable_value(
+                                    &mut d.overlay_on,
+                                    Some(ids[j]),
+                                    format!("over {}", names[j]),
+                                );
+                            }
+                        });
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     if ui.small_button("×").on_hover_text("Close").clicked() {
@@ -1066,9 +1214,17 @@ impl App {
     }
 
     /// Splits `rect` into one cell per visible image, with draggable dividers.
+    /// Images pinned as overlays are painted on top of their host instead.
     fn tiles(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
+        // an overlay whose host is gone goes back to having a pane of its own
+        let ids: Vec<u64> = self.docs.iter().map(|d| d.id).collect();
+        for d in &mut self.docs {
+            if d.overlay_on.is_some_and(|h| !ids.contains(&h)) {
+                d.overlay_on = None;
+            }
+        }
         let vis: Vec<usize> = (0..self.docs.len())
-            .filter(|i| self.docs[*i].visible)
+            .filter(|i| self.docs[*i].visible && self.docs[*i].overlay_on.is_none())
             .collect();
         if vis.is_empty() {
             ui.painter().text(
@@ -1111,6 +1267,7 @@ impl App {
         let ys = edges(&self.rows, rect.top(), rect.height());
 
         let mut hit = None;
+        let mut slot = 0u64;
         for (k, &di) in vis.iter().enumerate() {
             let (r, c) = (k / cols, k % cols);
             // a short last row spreads its cells over the whole width
@@ -1126,10 +1283,33 @@ impl App {
                 egui::Rect::from_min_max(egui::pos2(xs[c], ys[r]), egui::pos2(xs[c + 1], ys[r + 1]))
             }
             .shrink(2.0);
-            self.docs[di].slot_base = (k as u64 % TILES) * VIEWS;
+
+            self.docs[di].slot_base = slot;
+            slot = (slot + VIEWS) % (VIEWS * TILES);
             if self.docs[di].viewport(ui, cell, self.scalebar, n > 1) {
                 hit = Some(di);
             }
+
+            // overlays reuse the host's panels, so they need its view state
+            let host = self.docs[di].id;
+            let (panels, mode, cross, views, placed) = {
+                let h = &self.docs[di];
+                (h.panels.clone(), h.mode, h.cross, h.views, h.placed)
+            };
+            for oi in 0..self.docs.len() {
+                let o = &mut self.docs[oi];
+                if o.overlay_on != Some(host) || !o.visible {
+                    continue;
+                }
+                o.mode = mode;
+                o.cross = cross;
+                o.views = views;
+                o.placed = placed;
+                o.slot_base = slot;
+                slot = (slot + VIEWS) % (VIEWS * TILES);
+                o.draw_over(ui, &panels);
+            }
+
             if di == self.active && n > 1 {
                 ui.painter().rect_stroke(
                     cell.expand(1.0),
@@ -1192,6 +1372,28 @@ impl App {
         }
     }
 
+    /// Copies pan, zoom and crosshair from `from` to every other image of the same
+    /// size, so equally shaped datasets move as one.
+    fn sync_views(&mut self, from: usize) {
+        if !self.sync || from >= self.docs.len() {
+            return;
+        }
+        let Some(dims) = self.docs[from].dims() else {
+            return;
+        };
+        let (views, cross, cam) = {
+            let d = &self.docs[from];
+            (d.views, d.cross, d.cam)
+        };
+        for (i, d) in self.docs.iter_mut().enumerate() {
+            if i != from && d.overlay_on.is_none() && d.dims() == Some(dims) {
+                d.views = views;
+                d.cross = cross;
+                d.cam = cam;
+            }
+        }
+    }
+
     fn screenshot(&mut self, ctx: &egui::Context) {
         if !self.shooting {
             return;
@@ -1248,6 +1450,7 @@ impl eframe::App for App {
                 self.tiles(ui, rect);
             });
 
+        self.sync_views(self.active);
         for d in &mut self.docs {
             d.stream(ctx);
         }
@@ -1314,8 +1517,11 @@ fn channel_ui(ui: &mut egui::Ui, i: usize, c: &mut Channel) {
             ui.color_edit_button_rgb(&mut c.color);
         }
     });
-    let (a, b) = (c.dmin, c.dmax.max(c.dmin + 1e-6));
-    range_slider(ui, i, &mut c.lo, &mut c.hi, a, b);
+    // a label id is not an intensity, so a contrast window means nothing for it
+    if c.cmap != Cmap::Labels {
+        let (a, b) = (c.dmin, c.dmax.max(c.dmin + 1e-6));
+        range_slider(ui, i, &mut c.lo, &mut c.hi, a, b);
+    }
     ui.add_space(6.0);
 }
 

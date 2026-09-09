@@ -73,44 +73,38 @@ pub fn blosc(src: &[u8]) -> Result<Vec<u8>, String> {
         return Err("blosc: zero blocksize".into());
     }
     let nblocks = nbytes.div_ceil(blocksize);
+    let split = flags & 0x10 == 0; // blocks may be cut into `typesize` streams
     let mut out = Vec::with_capacity(nbytes);
     for i in 0..nblocks {
         let start = rd(16 + i * 4);
-        let end = if i + 1 < nblocks {
-            rd(16 + (i + 1) * 4)
-        } else {
-            src.len()
-        };
-        let blk = src.get(start..end).ok_or("blosc: bad block offset")?;
         let want = blocksize.min(nbytes - i * blocksize);
-        // A block holds one or more length-prefixed streams (blosc "splits" a block
-        // into `typesize` streams for some compressors); walk them to count.
-        let mut spans = Vec::new();
-        let mut p = 0;
-        while p + 4 <= blk.len() {
-            let n = u32::from_le_bytes(blk[p..p + 4].try_into().unwrap()) as usize;
-            let s = blk.get(p + 4..p + 4 + n).ok_or("blosc: truncated stream")?;
-            spans.push(s);
-            p += 4 + n;
-        }
-        if spans.is_empty() {
-            return Err("blosc: empty block".into());
-        }
-        let per = want / spans.len();
+        // How many length-prefixed streams this block holds (the rule in blosc_d).
+        // Block offsets are NOT in increasing order, so the end of a block can only
+        // be found by walking its streams.
+        let nsplits = if split && elem <= 16 && want / elem >= 128 && want == blocksize {
+            elem
+        } else {
+            1
+        };
+        let neblock = want / nsplits;
         let mut block = Vec::with_capacity(want);
-        for (j, raw) in spans.iter().enumerate() {
-            let n = if j + 1 == spans.len() {
-                want - per * j
-            } else {
-                per
-            };
-            if raw.len() == n {
+        let mut p = start;
+        for _ in 0..nsplits {
+            let n = u32::from_le_bytes(
+                src.get(p..p + 4)
+                    .ok_or("blosc: bad block offset")?
+                    .try_into()
+                    .unwrap(),
+            ) as usize;
+            let raw = src.get(p + 4..p + 4 + n).ok_or("blosc: truncated stream")?;
+            p += 4 + n;
+            if n == neblock {
                 block.extend_from_slice(raw); // stored uncompressed
                 continue;
             }
             block.extend_from_slice(&match flags >> 5 {
                 0 => return Err("blosc: blosclz not supported (use zstd/lz4/zlib)".into()),
-                1 => lz4_flex::block::decompress(raw, n).map_err(|e| e.to_string())?,
+                1 => lz4_flex::block::decompress(raw, neblock).map_err(|e| e.to_string())?,
                 3 => zlib(raw)?,
                 4 => zstd(raw)?,
                 c => return Err(format!("blosc: compressor format {c} not supported")),
@@ -120,7 +114,7 @@ pub fn blosc(src: &[u8]) -> Result<Vec<u8>, String> {
         // leaves a block alone unless it holds a whole number of 8-element groups
         // (see blosc_c / blosc_internal_bitshuffle in c-blosc)
         if flags & 4 != 0 {
-            if (block.len() / elem) % 8 == 0 {
+            if (block.len() / elem).is_multiple_of(8) {
                 block = bitunshuffle(&block, elem);
             }
         } else if flags & 1 != 0 && elem > 1 {
@@ -130,4 +124,21 @@ pub fn blosc(src: &[u8]) -> Result<Vec<u8>, String> {
     }
     out.truncate(nbytes);
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    /// A real int8 label chunk: lz4, byte shuffle, five blocks — and block offsets
+    /// that are *not* in increasing order, so a block's end can only be found by
+    /// walking its length-prefixed streams.
+    #[test]
+    fn blosc_lz4_shuffle_unordered_blocks() {
+        let raw = include_bytes!("../tests/data/labels_lz4_shuffle.chunk");
+        let out = super::blosc(raw).unwrap();
+        assert_eq!(out.len(), 553_656);
+        let v: Vec<i8> = out.iter().map(|b| *b as i8).collect();
+        assert_eq!(v.iter().filter(|x| **x != 0).count(), 29_783);
+        assert_eq!(*v.iter().max().unwrap(), 61);
+        assert_eq!(v.iter().map(|x| *x as i64).sum::<i64>(), 1_345_390);
+    }
 }

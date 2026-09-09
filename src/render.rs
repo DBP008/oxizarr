@@ -21,6 +21,8 @@ pub struct Uni {
     pub det: [f32; 4],
     pub dmin: [f32; 4],
     pub dmax: [f32; 4],
+    /// x: overlay opacity, y: 1 when this pass is drawn over another image.
+    pub misc: [f32; 4],
     pub color: [[f32; 4]; MAX_CHANNELS],
     pub win: [[f32; 4]; MAX_CHANNELS],
 }
@@ -36,6 +38,7 @@ impl Default for Uni {
             det: [1.0, 1.0, 1.0, 0.0],
             dmin: [0.0; 4],
             dmax: [0.0; 4],
+            misc: [1.0, 0.0, 0.0, 0.0],
             color: [[1.0; 4]; MAX_CHANNELS],
             win: [[0.0, 1.0, 0.0, 0.0]; MAX_CHANNELS],
         }
@@ -59,6 +62,8 @@ struct Bound {
 
 pub struct Resources {
     pipeline: wgpu::RenderPipeline,
+    /// Same pipeline with alpha blending, for drawing one image over another.
+    blend: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     uni: wgpu::Buffer,
     /// Textures per open image, keyed by document id.
@@ -132,27 +137,35 @@ impl Resources {
             bind_group_layouts: &[&layout],
             push_constant_ranges: &[],
         });
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("volume"),
-            layout: Some(&pl),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs"),
-                buffers: &[],
-                compilation_options: Default::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs"),
-                targets: &[Some(target.into())],
-                compilation_options: Default::default(),
-            }),
-            primitive: Default::default(),
-            depth_stencil: None,
-            multisample: Default::default(),
-            multiview: None,
-            cache: None,
-        });
+        let make = |label, blend| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some("fs"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target,
+                        blend,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview: None,
+                cache: None,
+            })
+        };
+        let pipeline = make("volume", None);
+        let blend = make("volume overlay", Some(wgpu::BlendState::ALPHA_BLENDING));
         let uni = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("uni"),
             size: STRIDE * SLOTS,
@@ -161,6 +174,7 @@ impl Resources {
         });
         Resources {
             pipeline,
+            blend,
             layout,
             uni,
             docs: Default::default(),
@@ -210,6 +224,8 @@ pub struct Draw {
     /// Which image this viewport belongs to, and which uniform slot it uses.
     pub doc: u64,
     pub slot: u64,
+    /// Blend over what is already there instead of replacing it.
+    pub over: bool,
     pub uni: Uni,
     /// `(generation, volume)` for the whole-image and the detail texture. The
     /// generation tells the renderer when a re-upload is needed.
@@ -271,7 +287,7 @@ impl egui_wgpu::CallbackTrait for Draw {
         let Some(bind) = r.docs.get(&self.doc).and_then(|d| d.bind.as_ref()) else {
             return;
         };
-        rp.set_pipeline(&r.pipeline);
+        rp.set_pipeline(if self.over { &r.blend } else { &r.pipeline });
         rp.set_bind_group(0, bind, &[(self.slot * STRIDE) as u32]);
         rp.draw(0..3, 0..1);
     }
