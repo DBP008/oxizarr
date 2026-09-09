@@ -31,6 +31,19 @@ impl Cmap {
     pub fn name(self) -> &'static str {
         ["solid", "gray", "viridis", "plasma", "inferno", "magma"][self as usize]
     }
+
+    /// A colour that stands for this map in the UI: its midpoint, which is what
+    /// tells viridis from plasma at a glance. `Solid` has no colour of its own.
+    pub fn tint(self) -> Option<[f32; 3]> {
+        Some(match self {
+            Cmap::Solid => return None,
+            Cmap::Gray => [0.85, 0.85, 0.85],
+            Cmap::Viridis => [0.13, 0.57, 0.55],
+            Cmap::Plasma => [0.80, 0.28, 0.47],
+            Cmap::Inferno => [0.73, 0.21, 0.33],
+            Cmap::Magma => [0.72, 0.21, 0.48],
+        })
+    }
 }
 
 #[derive(Clone)]

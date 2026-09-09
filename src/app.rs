@@ -728,16 +728,33 @@ impl App {
             } else {
                 "streaming"
             };
-            ui.add(egui::ProgressBar::new(p).desired_height(6.0).text(label));
+            ui.add(
+                egui::ProgressBar::new(p)
+                    .desired_height(16.0)
+                    .text(RichText::new(label).small()),
+            );
         }
         ui.separator();
 
+        let Some(img) = self.img.clone() else { return };
+        let mut reload = false;
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("MODE:").strong());
+            ui.selectable_value(&mut self.mode, Mode::Two, "2D");
+            ui.selectable_value(&mut self.mode, Mode::Ortho, "Ortho");
+            ui.selectable_value(&mut self.mode, Mode::Three, "3D");
+        });
+        ui.checkbox(&mut self.scalebar, "scale bar");
+        ui.separator();
+
+        // --- controls that belong to this image ---
         if self.sources.len() > 1 {
             ui.horizontal(|ui| {
-                ui.label("Image");
+                ui.label("image");
                 let old = self.source;
                 egui::ComboBox::from_id_salt("src")
-                    .width(150.0)
+                    .width(160.0)
                     .selected_text(self.sources[self.source].label.clone())
                     .show_ui(ui, |ui| {
                         for (i, s) in self.sources.iter().enumerate() {
@@ -750,44 +767,23 @@ impl App {
             });
         }
 
-        let Some(img) = self.img.clone() else { return };
-        let mut reload = false;
-
-        ui.horizontal(|ui| {
-            ui.selectable_value(&mut self.mode, Mode::Two, "2D");
-            ui.selectable_value(&mut self.mode, Mode::Ortho, "Ortho");
-            ui.selectable_value(&mut self.mode, Mode::Three, "3D");
-            ui.separator();
-            ui.checkbox(&mut self.scalebar, "scale");
-            if ui
-                .button("⤓ png")
-                .on_hover_text("Save a screenshot")
-                .clicked()
-            {
-                self.shooting = true;
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
-            }
-        });
-
         let nz = img.len_of(0, "z"); // level 0 so every plane is reachable
         if nz > 1 && self.mode != Mode::Three {
-            let mut z = ((self.cross[0] * nz as f32) as usize).min(nz - 1);
-            if ui
-                .add(egui::Slider::new(&mut z, 0..=nz - 1).text("z"))
-                .changed()
-            {
-                self.cross[0] = (z as f32 + 0.5) / nz as f32;
-            }
+            ui.horizontal(|ui| {
+                ui.label("z");
+                let mut z = ((self.cross[0] * nz as f32) as usize).min(nz - 1);
+                if ui.add(egui::Slider::new(&mut z, 0..=nz - 1)).changed() {
+                    self.cross[0] = (z as f32 + 0.5) / nz as f32;
+                }
+            });
         }
 
         let nt = img.len_of(0, "t");
         if nt > 1 {
             ui.horizontal(|ui| {
+                ui.label("t");
                 let mut t = self.t;
-                if ui
-                    .add(egui::Slider::new(&mut t, 0..=nt - 1).text("t"))
-                    .changed()
-                {
+                if ui.add(egui::Slider::new(&mut t, 0..=nt - 1)).changed() {
                     self.t = t;
                     reload = true;
                 }
@@ -802,9 +798,11 @@ impl App {
                 ctx.request_repaint();
             }
         }
+        ui.separator();
 
+        // --- rendering ---
         ui.horizontal(|ui| {
-            ui.label("γ");
+            ui.label("gamma");
             ui.add(egui::Slider::new(&mut self.gamma, 0.2..=3.0).logarithmic(true));
         });
         if self.mode == Mode::Three {
@@ -814,18 +812,22 @@ impl App {
             });
         }
 
-        ui.separator();
         let show = |r: Roi| {
             format!(
                 "L{} · {}×{}×{} at ({}, {}, {})",
                 r.level, r.size[0], r.size[1], r.size[2], r.origin[0], r.origin[1], r.origin[2]
             )
         };
+        let base_roi = self.base.as_ref().map(|v| v.roi);
         ui.label(
             RichText::new(
                 match (self.detail.as_ref().map(|v| v.roi), self.desired()) {
                     (Some(d), Some(w)) if d != w => format!("detail {} -> {}", show(d), show(w)),
                     (Some(d), _) => format!("detail {}", show(d)),
+                    // the whole image already is what the view wants
+                    (None, w) if w.is_some() && w == base_roi => {
+                        format!("level {} · all of it", self.base_level)
+                    }
                     (None, Some(w)) => {
                         format!("overview: level {} -> {}", self.base_level, show(w))
                     }
@@ -844,6 +846,13 @@ impl App {
                 channel_ui(ui, i, c);
             }
         }
+
+        ui.separator();
+        if ui.button("Save screenshot (PNG)").clicked() {
+            self.shooting = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(Default::default()));
+        }
+        ui.add_space(6.0);
 
         if reload {
             self.load_base(ctx);
@@ -874,9 +883,19 @@ fn style(ctx: &egui::Context) {
 fn channel_ui(ui: &mut egui::Ui, i: usize, c: &mut Channel) {
     ui.horizontal(|ui| {
         ui.checkbox(&mut c.on, "");
-        if c.cmap == Cmap::Solid {
-            ui.color_edit_button_rgb(&mut c.color);
-        }
+        // name in the channel's own colour, lifted towards white so it stays readable
+        let t = c.cmap.tint().unwrap_or(c.color);
+        let lit = |v: f32| ((v * 0.65 + 0.35) * 255.0) as u8;
+        // fixed-width name slot so the colormap pickers line up into a column
+        let name = RichText::new(&c.label)
+            .color(Color32::from_rgb(lit(t[0]), lit(t[1]), lit(t[2])))
+            .strong();
+        ui.scope(|ui| {
+            ui.set_min_width(108.0);
+            ui.set_max_width(108.0);
+            ui.add(egui::Label::new(name).truncate())
+                .on_hover_text(&c.label);
+        });
         egui::ComboBox::from_id_salt(("cmap", i))
             .width(78.0)
             .selected_text(c.cmap.name())
@@ -885,7 +904,9 @@ fn channel_ui(ui: &mut egui::Ui, i: usize, c: &mut Channel) {
                     ui.selectable_value(&mut c.cmap, m, m.name());
                 }
             });
-        ui.label(RichText::new(&c.label).small());
+        if c.cmap == Cmap::Solid {
+            ui.color_edit_button_rgb(&mut c.color);
+        }
     });
     let (a, b) = (c.dmin, c.dmax.max(c.dmin + 1e-6));
     range_slider(ui, i, &mut c.lo, &mut c.hi, a, b);
@@ -1106,7 +1127,7 @@ fn deliver(png: Vec<u8>) -> Option<String> {
     use wasm_bindgen::JsCast;
     let doc = web_sys::window()?.document()?;
     let arr = js_sys::Array::of1(&js_sys::Uint8Array::from(&png[..]).into());
-    let mut opts = web_sys::BlobPropertyBag::new();
+    let opts = web_sys::BlobPropertyBag::new();
     opts.set_type("image/png");
     let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&arr, &opts).ok()?;
     let url = web_sys::Url::create_object_url_with_blob(&blob).ok()?;
@@ -1129,6 +1150,8 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _f: &mut eframe::Frame) {
         self.poll(ctx);
         if self.shooting {
+            // the frame carrying the screenshot only happens if we ask for it
+            ctx.request_repaint();
             let shot = ctx.input(|i| {
                 i.events.iter().find_map(|e| match e {
                     egui::Event::Screenshot { image, .. } => Some(image.clone()),
