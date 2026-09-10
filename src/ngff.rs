@@ -692,7 +692,7 @@ async fn cached_get(
 /// range of every inner chunk, and the wanted ones are read directly.
 ///
 /// Falls back to the whole object whenever ranges do not work out — a store that
-/// ignores `Range`, or a ROI that wants most of the shard anyway.
+/// ignores `Range`, a small object, or a ROI that wants most of the shard anyway.
 async fn fetch_chunk(
     store: &Store,
     a: &Array,
@@ -708,7 +708,7 @@ async fn fetch_chunk(
     if let Some(v) = cache.lock().unwrap().map.get(&whole).cloned() {
         return Some(Raw::Whole(v));
     }
-    let Some(span) = a.index_span() else {
+    let Some(span) = a.index_span().filter(|_| a.worth_ranging(ci, want)) else {
         return full().await.map(Raw::Whole);
     };
     let Some(index) = cached_get(store, cache, format!("{whole}#i"), key, Some(span)).await else {
@@ -717,10 +717,6 @@ async fn fetch_chunk(
     let parts = a.wanted_inner(&index, ci, want);
     if parts.is_empty() {
         return None; // every inner chunk this ROI touches is empty: fill value
-    }
-    // Past a quarter of the shard the whole object is one request instead of many.
-    if parts.len() * 4 >= a.inner_count() {
-        return full().await.map(Raw::Whole);
     }
 
     // Group what is missing into as few requests as possible: inner chunks are

@@ -21,6 +21,10 @@ pub struct Uni {
     pub det: [f32; 4],
     pub dmin: [f32; 4],
     pub dmax: [f32; 4],
+    /// Base box lower/upper corner, in 0..1 of the image. The base is the whole
+    /// image in 3D and Ortho, but only the z slab in view in 2D.
+    pub bmin: [f32; 4],
+    pub bmax: [f32; 4],
     /// x: overlay opacity, y: 1 when this pass is drawn over another image.
     pub misc: [f32; 4],
     pub color: [[f32; 4]; MAX_CHANNELS],
@@ -38,6 +42,8 @@ impl Default for Uni {
             det: [1.0, 1.0, 1.0, 0.0],
             dmin: [0.0; 4],
             dmax: [0.0; 4],
+            bmin: [0.0; 4],
+            bmax: [1.0, 1.0, 1.0, 0.0],
             misc: [1.0, 0.0, 0.0, 0.0],
             color: [[1.0; 4]; MAX_CHANNELS],
             win: [[0.0, 1.0, 0.0, 0.0]; MAX_CHANNELS],

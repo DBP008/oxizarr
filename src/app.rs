@@ -241,14 +241,36 @@ impl Doc {
         });
     }
 
-    fn load_base(&mut self, ctx: &egui::Context) {
-        let Some(img) = self.img.clone() else { return };
-        let roi = Roi {
+    /// The overview to hold: the coarsest level, whole in Ortho and 3D, but only the
+    /// z slab in view in 2D.
+    ///
+    /// Levels do not have to downsample z, and often do not: `idr0066` keeps all 1937
+    /// planes at every level, so its coarsest level is still 194 stored objects and
+    /// ~250 MB of inflation. In 2D none of it is on screen but one plane. The slab is
+    /// one chunk deep, so scrubbing z inside a chunk costs nothing and crossing one
+    /// costs a chunk.
+    fn base_roi(&self) -> Option<Roi> {
+        let img = self.img.as_ref()?;
+        let dims = img.dims(self.base_level);
+        let mut roi = Roi {
             level: self.base_level,
             t: self.t,
             origin: [0; 3],
-            size: img.dims(self.base_level),
+            size: dims,
         };
+        if self.mode == Mode::Two && dims[2] > 1 {
+            let g = img
+                .axis("z")
+                .map_or(1, |i| img.levels[self.base_level].array.grain()[i].max(1));
+            let z = ((self.cross[0] * dims[2] as f32) as usize).min(dims[2] - 1);
+            roi.origin[2] = z / g * g;
+            roi.size[2] = g.min(dims[2] - roi.origin[2]);
+        }
+        Some(roi)
+    }
+
+    fn load_base(&mut self, ctx: &egui::Context) {
+        let Some(roi) = self.base_roi() else { return };
         self.detail = None;
         self.pending = None;
         self.request(roi, false, ctx);
@@ -406,6 +428,24 @@ impl Doc {
 
     /// Kicks off a detail load when the view has settled on a new region.
     fn stream(&mut self, ctx: &egui::Context) {
+        // The overview is a box now, not always the whole level: reload it when the z
+        // slab or the timepoint it holds is no longer the one in view. Debounced like
+        // a detail load, because a z or t drag would otherwise chase itself.
+        let now = ctx.input(|i| i.time);
+        if let (Some(b), Some(want)) = (&self.base, self.base_roi()) {
+            if b.roi != want {
+                if !self.base_due.is_finite() {
+                    self.base_due = now + 0.2;
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+                if now >= self.base_due && !self.busy_base {
+                    self.base_due = f64::INFINITY;
+                    self.load_base(ctx);
+                }
+            } else {
+                self.base_due = f64::INFINITY;
+            }
+        }
         if self.busy_base || self.base.is_none() {
             return;
         }
@@ -441,8 +481,12 @@ impl Doc {
         };
         let Some(img) = &self.img else { return u };
         if let Some(v) = &self.base {
-            let d = v.roi.size;
+            let (o, d, l) = (v.roi.origin, v.roi.size, v.level_dims);
             u.base = [d[0] as f32, d[1] as f32, d[2] as f32, self.gamma];
+            for a in 0..3 {
+                u.bmin[a] = o[a] as f32 / l[a] as f32;
+                u.bmax[a] = (o[a] + d[a]) as f32 / l[a] as f32;
+            }
             u.p0[2] = v.nc as f32;
         }
         if let Some(v) = &self.detail {
@@ -867,9 +911,6 @@ impl Doc {
                 let mut t = self.t;
                 if ui.add(egui::Slider::new(&mut t, 0..=nt - 1)).changed() {
                     self.t = t;
-                    // a whole level per timepoint is far too slow to chase a drag;
-                    // wait for the scrub to settle, the way `stream` does
-                    self.base_due = ctx.input(|i| i.time) + 0.2;
                 }
                 if ui.selectable_label(self.playing, "▶").clicked() {
                     self.playing = !self.playing;
@@ -910,17 +951,11 @@ impl Doc {
             }
         }
 
-        // playback advances one frame per completed load, so it needs no debounce
+        // playback advances one frame per completed load, so it needs no debounce;
+        // a scrubbed `t` goes through `stream`, which debounces every base reload
         if reload {
             self.base_due = f64::INFINITY;
             self.load_base(ctx);
-        } else if self.base_due.is_finite() {
-            if ctx.input(|i| i.time) >= self.base_due && !self.busy_base {
-                self.base_due = f64::INFINITY;
-                self.load_base(ctx);
-            } else {
-                ctx.request_repaint_after(std::time::Duration::from_millis(80));
-            }
         }
     }
 }

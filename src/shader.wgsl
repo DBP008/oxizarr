@@ -13,6 +13,8 @@ struct Uni {
   det:    vec4<f32>,  // detail dims xyz, 1 if a detail volume is bound
   dmin:   vec4<f32>,  // detail box lower corner, in 0..1 of the image
   dmax:   vec4<f32>,  // detail box upper corner
+  bmin:   vec4<f32>,  // base box lower corner (the whole image, or the z slab in 2D)
+  bmax:   vec4<f32>,  // base box upper corner
   misc:   vec4<f32>,  // x: overlay opacity, y: 1 when drawn as an overlay
   color:  array<vec4<f32>, 16>,  // rgb + on
   win:    array<vec4<f32>, 16>,  // lo, hi (0..1 of stored range), colormap index, _
@@ -42,7 +44,10 @@ fn fetch(p: vec3<f32>, c: i32) -> f32 {
     let v = vec3<i32>(clamp(q, vec3<f32>(0.0), vec3<f32>(0.999999)) * u.det.xyz);
     return textureLoad(det_tex, vec3<i32>(v.x, v.y, v.z * nc() + c), 0).r;
   }
-  let v = vec3<i32>(clamp(p, vec3<f32>(0.0), vec3<f32>(0.999999)) * u.base.xyz);
+  // the base is a box too: in 2D it is one z slab, so that opening an image does
+  // not have to read every plane of a level that never downsamples z
+  let b = (p - u.bmin.xyz) / max(u.bmax.xyz - u.bmin.xyz, vec3<f32>(1e-9));
+  let v = vec3<i32>(clamp(b, vec3<f32>(0.0), vec3<f32>(0.999999)) * u.base.xyz);
   return textureLoad(base_tex, vec3<i32>(v.x, v.y, v.z * nc() + c), 0).r;
 }
 

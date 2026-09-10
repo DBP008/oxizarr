@@ -355,11 +355,24 @@ impl Array {
         Some((if sh.index_at_end { -(len as i64) } else { 0 }, len))
     }
 
-    /// How many inner chunks one shard holds.
-    pub fn inner_count(&self) -> usize {
-        self.shard
-            .as_ref()
-            .map_or(1, |sh| self.grid(sh).iter().product())
+    /// Whether reading `want` out of chunk `ci` by range is worth the extra requests.
+    ///
+    /// Counting inner chunk *slots* would mislead: `idr0066` declares a
+    /// `[10,2048,2048]` chunk at every level, so at 64x64 it has 640 slots holding 10
+    /// real inner chunks, and its index alone is bigger than its data. Compare the
+    /// voxels instead, and leave small objects alone — one request beats two.
+    pub fn worth_ranging(&self, ci: &[usize], want: &[(usize, usize)]) -> bool {
+        if self.shard.is_none() {
+            return false;
+        }
+        let eff = self.clipped(ci);
+        let local = self.local_want(ci, want, &eff);
+        let total: usize = eff.iter().product();
+        let wanted: usize = local
+            .iter()
+            .map(|(lo, hi)| hi.saturating_sub(*lo))
+            .product();
+        total * self.dtype.size() > 1 << 20 && wanted * 4 < total
     }
 
     /// The inner chunks of shard `ci` that `want` actually touches, as

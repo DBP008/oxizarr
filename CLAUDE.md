@@ -25,9 +25,11 @@ Everything is pure Rust on purpose — see [Why no zarrs](#why-not-zarrs).
 ## Rendering
 
 **One pipeline, two of everything.** Two 3D textures are bound at once per image:
-`base` (whole image, coarsest level) and `det` (the region in view, finest level that
-fits). The fragment shader prefers `det` where it reaches and falls back to `base`, so
-pan and zoom never leave a hole. A second pipeline with `ALPHA_BLENDING` draws overlays;
+`base` (the coarsest level — the whole image in Ortho and 3D, only the z slab in view
+in 2D) and `det` (the region in view, finest level that fits). Both are boxes in image
+space: `u.bmin`/`u.bmax` and `u.dmin`/`u.dmax` say where they sit, and `fetch()` maps a
+point through whichever it uses. The fragment shader prefers `det` where it reaches and
+falls back to `base`, so pan and zoom never leave a hole. A second pipeline with `ALPHA_BLENDING` draws overlays;
 `Draw.over` picks between them.
 
 **Texture layout.** `R8Unorm` 3D, channels interleaved along z: `layer = z * nc + c`.
@@ -78,10 +80,24 @@ this: `Doc::busy` gives it the progress bar for whichever load is in flight, and
 `desired()` wants, the level's shape with its chunk and shard, and `visible_box`.
 A wrong ROI is obvious there and nowhere else. The sidebar keeps only the status line.
 
+### The overview is a box, not the whole level
+
+A pyramid level does not have to downsample z, and often does not: `idr0066` keeps all
+1937 planes at every level, so its *coarsest* level is 194 stored objects and ~250 MB of
+inflation — five seconds before anything appears, for a 2D view that shows one plane of
+it. `Doc::base_roi()` therefore loads only the z slab in view when the mode is 2D, one
+`grain()` chunk deep, and the whole level in Ortho and 3D, which genuinely need every
+plane. Scrubbing z inside a chunk costs nothing; crossing one costs a chunk.
+
+Opening `idr0066` this way paints the plane in well under 3 s where it used to show
+nothing at 3 s. The cost is that `Doc::norm` — the locked quantisation range — is now
+discovered from the first slab rather than the whole coarse volume.
+
 `Doc::stream()` debounces 0.25 s after the target stops changing, so a drag does not
-chase itself. Scrubbing `t` debounces the same way (`Doc::base_due`, 0.2 s) — a
-timepoint is a whole base level, far too much to reload every frame of a drag.
-Playback is exempt: it advances one frame per completed load, so it self-throttles. `load_roi` fetches 16 chunks at a time (`futures_util::join_all`) — a
+chase itself. It owns *every* base reload too (`Doc::base_due`, 0.2 s): a new z slab, a
+new timepoint, or a mode change all show up as `base_roi()` disagreeing with the ROI on
+the GPU. Playback is exempt: it advances one frame per completed load, so it
+self-throttles. `load_roi` fetches 16 chunks at a time (`futures_util::join_all`) — a
 z-stack is hundreds of chunks and one round trip each is unusable remotely.
 
 `spawn` on wasm is `spawn_local` — a load decodes on the thread that paints. `load_roi`
@@ -112,8 +128,12 @@ how the index at the end of a shard is read without knowing the object's size).
 4. hands them to `Array::decode_parts`, which fills the rest with the fill value.
 
 It **falls back to the whole object** whenever ranges do not pay or do not work: the
-shard is already cached, the ROI wants more than a quarter of it, the store ignores
-`Range` (HTTP 200 instead of 206), or any span read fails. A store without range
+shard is already cached, `Array::worth_ranging` says no, the store ignores `Range`
+(HTTP 200 instead of 206), or any span read fails. `worth_ranging` compares *voxels*
+wanted against voxels in bounds, and leaves anything under 1 MB alone — counting inner
+chunk slots misleads badly, since `idr0066` declares a `[10,2048,2048]` chunk at every
+level, so at 64×64 it has 640 slots holding 10 real inner chunks and an index bigger
+than its data. Reading that level whole is 1437 ms against 2644 ms for index-then-parts. A store without range
 support behaves exactly as before, one request per shard.
 
 Measured: a 512×512 tile of a level-0 plane on `idr0066` is 223 ms against a 44 MB
