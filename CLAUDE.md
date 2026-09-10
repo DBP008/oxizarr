@@ -18,7 +18,7 @@ the pixels. It also builds native, which is the fastest way to debug the data pa
 | `src/ngff.rs` | OME metadata, the document model, and the ROI loader |
 | `src/render.rs` | wgpu resources, uniforms, and the egui paint callback |
 | `src/shader.wgsl` | slice + ray-march + colormaps, one shader for every mode |
-| `src/app.rs` | egui: top bar, sidebar, tiling, per-image state |
+| `src/app.rs` | egui: top bar, sidebar, dev panel, tiling, per-image state |
 
 Everything is pure Rust on purpose — see [Why no zarrs](#why-not-zarrs).
 
@@ -71,6 +71,11 @@ eframe defaults to WebGL2 baseline limits, which cap 3D textures at **256** voxe
    chunk otherwise — then coarsen the level until it `fits()`. Snapping to the
    shard rounds every view up to 2048 voxels an axis on the IDR v0.5 stores,
    which is the whole plane, and costs several pyramid levels of detail.
+
+The **Dev** panel (top bar, next to Setup; off by default) is the window onto all of
+this: `Doc::dev_lines` prints streaming progress, the last load's timing, the ROI on
+the GPU against the one `desired()` wants, the level's shape with its chunk and
+shard, and `visible_box`. A wrong ROI is obvious there and nowhere else.
 
 `Doc::stream()` debounces 0.25 s after the target stops changing, so a drag does not
 chase itself. `load_roi` fetches 16 chunks at a time (`futures_util::join_all`) — a

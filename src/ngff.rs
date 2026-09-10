@@ -709,7 +709,13 @@ pub async fn load_roi(
     // has to discover the range, needs the f32 accumulator.
     let known: Option<Vec<(f32, f32)>> = fixed.map(|f| {
         (0..nc)
-            .map(|c| if is_label { (0.0, 255.0) } else { f[c.min(f.len() - 1)] })
+            .map(|c| {
+                if is_label {
+                    (0.0, 255.0)
+                } else {
+                    f[c.min(f.len() - 1)]
+                }
+            })
             .collect()
     });
     let mut acc = match &known {

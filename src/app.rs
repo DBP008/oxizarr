@@ -740,6 +740,77 @@ impl Doc {
         }
     }
 
+    /// Everything the dev panel shows for this image: where the last load's time went,
+    /// what is on the GPU, and what the view is asking for. The first thing to look at
+    /// when the level stops improving as you zoom.
+    fn dev_lines(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.busy_base || self.busy_detail {
+            let p = self.progress.load(Ordering::Relaxed);
+            let what = if self.busy_base {
+                "loading"
+            } else {
+                "streaming"
+            };
+            out.push(format!("{what} {p}%"));
+        }
+        if !self.timing.is_empty() {
+            out.push(self.timing.clone());
+        }
+        let Some(img) = self.img.as_ref() else {
+            return out;
+        };
+        let show = |r: Roi| {
+            format!(
+                "L{} · {}×{}×{} at ({}, {}, {})",
+                r.level, r.size[0], r.size[1], r.size[2], r.origin[0], r.origin[1], r.origin[2]
+            )
+        };
+        let base_roi = self.base.as_ref().map(|v| v.roi);
+        out.push(
+            match (self.detail.as_ref().map(|v| v.roi), self.desired()) {
+                (Some(d), Some(w)) if d != w => format!("detail {} -> {}", show(d), show(w)),
+                (Some(d), _) => format!("detail {}", show(d)),
+                // the whole image already is what the view wants
+                (None, w) if w.is_some() && w == base_roi => {
+                    format!("level {} · all of it", self.base_level)
+                }
+                (None, Some(w)) => format!("overview: level {} -> {}", self.base_level, show(w)),
+                _ => format!("overview: level {}", self.base_level),
+            },
+        );
+
+        let lvl = self
+            .detail
+            .as_ref()
+            .map_or(self.base_level, |v| v.roi.level);
+        let arr = &img.levels[lvl].array;
+        // chunk shapes are in array-axis order; show them as x, y, z like everything else
+        let xyz = |v: &[usize]| {
+            let g = |n: &str| img.axis(n).map_or(1, |i| v[i]);
+            format!("{}×{}×{}", g("x"), g("y"), g("z"))
+        };
+        let d = img.dims(lvl);
+        let shard = if arr.grain() == arr.chunks.as_slice() {
+            String::new()
+        } else {
+            format!(" · shard {}", xyz(&arr.chunks))
+        };
+        out.push(format!(
+            "L{lvl} · shape {}×{}×{} · chunk {}{shard}",
+            d[0],
+            d[1],
+            d[2],
+            xyz(arr.grain())
+        ));
+        let v = self.visible_box();
+        out.push(format!(
+            "in view x {:.3}–{:.3} · y {:.3}–{:.3} · z {:.3}–{:.3}",
+            v[0][0], v[0][1], v[1][0], v[1][1], v[2][0], v[2][1]
+        ));
+        out
+    }
+
     /// Level-0 voxel dimensions, used to decide what can overlay or sync with what.
     fn dims(&self) -> Option<[usize; 3]> {
         self.img.as_ref().map(|i| i.dims(0))
@@ -751,20 +822,13 @@ impl Doc {
         ui.label(RichText::new(short(&self.title, 34)).strong())
             .on_hover_text(&self.title);
         ui.label(RichText::new(&self.status).small());
-        if !self.timing.is_empty() {
-            ui.label(RichText::new(&self.timing).small().weak());
-        }
-        if self.busy_base || self.busy_detail {
+        // only the first load blocks the view; streaming progress lives in the dev panel
+        if self.busy_base {
             let p = self.progress.load(Ordering::Relaxed) as f32 / 100.0;
-            let label = if self.busy_base {
-                "loading"
-            } else {
-                "streaming"
-            };
             ui.add(
                 egui::ProgressBar::new(p)
                     .desired_height(16.0)
-                    .text(RichText::new(label).small()),
+                    .text(RichText::new("loading").small()),
             );
         }
         let Some(img) = self.img.clone() else { return };
@@ -839,65 +903,6 @@ impl Doc {
             });
         }
 
-        let show = |r: Roi| {
-            format!(
-                "L{} · {}×{}×{} at ({}, {}, {})",
-                r.level, r.size[0], r.size[1], r.size[2], r.origin[0], r.origin[1], r.origin[2]
-            )
-        };
-        let base_roi = self.base.as_ref().map(|v| v.roi);
-        ui.label(
-            RichText::new(
-                match (self.detail.as_ref().map(|v| v.roi), self.desired()) {
-                    (Some(d), Some(w)) if d != w => format!("detail {} -> {}", show(d), show(w)),
-                    (Some(d), _) => format!("detail {}", show(d)),
-                    // the whole image already is what the view wants
-                    (None, w) if w.is_some() && w == base_roi => {
-                        format!("level {} · all of it", self.base_level)
-                    }
-                    (None, Some(w)) => {
-                        format!("overview: level {} -> {}", self.base_level, show(w))
-                    }
-                    _ => format!("overview: level {}", self.base_level),
-                },
-            )
-            .small()
-            .color(Color32::from_gray(130)),
-        );
-
-        // What is actually on the GPU, and what the view is asking for. Both are the
-        // first thing to look at when the level stops improving as you zoom.
-        let mut dim = |t: String| {
-            ui.label(
-                RichText::new(t)
-                    .small()
-                    .color(Color32::from_gray(110)),
-            );
-        };
-        let lvl = self.detail.as_ref().map_or(self.base_level, |v| v.roi.level);
-        let arr = &img.levels[lvl].array;
-        // chunk shapes are in array-axis order; show them as x, y, z like everything else
-        let xyz = |v: &[usize]| {
-            let g = |n: &str| img.axis(n).map_or(1, |i| v[i]);
-            format!("{}×{}×{}", g("x"), g("y"), g("z"))
-        };
-        let d = img.dims(lvl);
-        let shard = (arr.grain() != arr.chunks.as_slice())
-            .then(|| format!(" · shard {}", xyz(&arr.chunks)))
-            .unwrap_or_default();
-        dim(format!(
-            "L{lvl} · shape {}×{}×{} · chunk {}{shard}",
-            d[0],
-            d[1],
-            d[2],
-            xyz(arr.grain())
-        ));
-        let v = self.visible_box();
-        dim(format!(
-            "in view x {:.3}–{:.3} · y {:.3}–{:.3} · z {:.3}–{:.3}",
-            v[0][0], v[0][1], v[1][0], v[1][1], v[2][0], v[2][1]
-        ));
-
         ui.separator();
         ui.label(RichText::new("Channels").strong());
         let nc = self.base.as_ref().map_or(img.channels.len(), |v| v.nc);
@@ -946,6 +951,7 @@ pub struct App {
 
     url: String,
     show_side: bool,
+    dev: bool,
     scalebar: bool,
     /// Pan and zoom move together for images of the same size.
     sync: bool,
@@ -987,6 +993,7 @@ impl App {
             gen: 0,
             url: "https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001240.zarr".into(),
             show_side: true,
+            dev: false,
             scalebar: true,
             sync: true,
             seen: Default::default(),
@@ -1104,6 +1111,26 @@ impl App {
         }
     }
 
+    /// A floating, collapsible panel: one block per open image. Off by default —
+    /// this is for debugging what the streamer decided, not for reading pixels.
+    fn dev_panel(&mut self, ctx: &egui::Context) {
+        let mut open = self.dev;
+        egui::Window::new("Dev")
+            .open(&mut open)
+            .default_pos([80.0, 60.0])
+            .resizable(false)
+            .show(ctx, |ui| {
+                for d in self.docs.iter().filter(|d| d.visible) {
+                    ui.label(RichText::new(short(&d.title, 34)).small().strong());
+                    for l in d.dev_lines() {
+                        ui.label(RichText::new(l).small().color(Color32::from_gray(150)));
+                    }
+                    ui.separator();
+                }
+            });
+        self.dev = open;
+    }
+
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1113,6 +1140,13 @@ impl App {
                     .clicked()
                 {
                     self.show_side = !self.show_side;
+                }
+                if ui
+                    .selectable_label(self.dev, "Dev")
+                    .on_hover_text("Streaming and ROI diagnostics")
+                    .clicked()
+                {
+                    self.dev = !self.dev;
                 }
                 ui.separator();
                 let mut activate = None;
@@ -1466,6 +1500,7 @@ impl eframe::App for App {
         self.poll(ctx);
         self.screenshot(ctx);
         self.top_bar(ctx);
+        self.dev_panel(ctx);
 
         if self.show_side {
             egui::SidePanel::left("side")

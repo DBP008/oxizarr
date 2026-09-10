@@ -374,9 +374,7 @@ impl Array {
                 base[i] = rem % grid[i] * sh.inner[i];
                 rem /= grid[i];
             }
-            if (0..rank)
-                .any(|i| base[i] >= want[i].1 || base[i] + sh.inner[i] <= want[i].0)
-            {
+            if (0..rank).any(|i| base[i] >= want[i].1 || base[i] + sh.inner[i] <= want[i].0) {
                 continue; // outside the array, or outside what the caller asked for
             }
             let (a, b) = (off as usize, (off + len) as usize);
