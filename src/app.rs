@@ -100,6 +100,8 @@ struct Doc {
     pending: Option<Roi>,
     last_want: Option<Roi>,
     due: f64,
+    /// When a scrubbed timepoint may load. `INFINITY` when nothing is waiting.
+    base_due: f64,
     norm: Option<Vec<(f32, f32)>>,
 
     status: String,
@@ -157,6 +159,7 @@ impl Doc {
             pending: None,
             last_want: None,
             due: 0.0,
+            base_due: f64::INFINITY,
             norm: None,
             status: "reading…".into(),
             timing: String::new(),
@@ -825,6 +828,7 @@ impl Doc {
         ui.label(RichText::new(&self.status).small());
         let Some(img) = self.img.clone() else { return };
         ui.separator();
+        // set only by playback: the t slider debounces through `base_due` instead
         let mut reload = false;
 
         if self.sources.len() > 1 {
@@ -863,7 +867,9 @@ impl Doc {
                 let mut t = self.t;
                 if ui.add(egui::Slider::new(&mut t, 0..=nt - 1)).changed() {
                     self.t = t;
-                    reload = true;
+                    // a whole level per timepoint is far too slow to chase a drag;
+                    // wait for the scrub to settle, the way `stream` does
+                    self.base_due = ctx.input(|i| i.time) + 0.2;
                 }
                 if ui.selectable_label(self.playing, "▶").clicked() {
                     self.playing = !self.playing;
@@ -904,8 +910,17 @@ impl Doc {
             }
         }
 
+        // playback advances one frame per completed load, so it needs no debounce
         if reload {
+            self.base_due = f64::INFINITY;
             self.load_base(ctx);
+        } else if self.base_due.is_finite() {
+            if ctx.input(|i| i.time) >= self.base_due && !self.busy_base {
+                self.base_due = f64::INFINITY;
+                self.load_base(ctx);
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_millis(80));
+            }
         }
     }
 }

@@ -79,7 +79,9 @@ this: `Doc::busy` gives it the progress bar for whichever load is in flight, and
 A wrong ROI is obvious there and nowhere else. The sidebar keeps only the status line.
 
 `Doc::stream()` debounces 0.25 s after the target stops changing, so a drag does not
-chase itself. `load_roi` fetches 16 chunks at a time (`futures_util::join_all`) — a
+chase itself. Scrubbing `t` debounces the same way (`Doc::base_due`, 0.2 s) — a
+timepoint is a whole base level, far too much to reload every frame of a drag.
+Playback is exempt: it advances one frame per completed load, so it self-throttles. `load_roi` fetches 16 chunks at a time (`futures_util::join_all`) — a
 z-stack is hundreds of chunks and one round trip each is unusable remotely.
 
 `spawn` on wasm is `spawn_local` — a load decodes on the thread that paints. `load_roi`
