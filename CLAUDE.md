@@ -61,6 +61,10 @@ eframe defaults to WebGL2 baseline limits, which cap 3D textures at **256** voxe
 1. `visible_box()` — the normalised interval each axis needs, unioned over the live
    viewports, padded 10%. In 2D that is one z plane; in Ortho it spans all three axes
    (which is why Ortho settles on a coarser level); in 3D it is everything.
+   **Two axis orders meet here**: `views`, `cross` and `in_plane` are indexed
+   `(z, y, x)`; `Roi`, `dims` and `visible_box`'s result are `(x, y, z)`. The
+   conversion is `2 - i`. Getting it wrong leaves an axis untouched, so it defaults
+   to the full extent and every load takes the whole plane along it.
 2. Level — the coarsest level whose voxel size is still ≤ the screen's units-per-pixel,
    so roughly one texel per pixel.
 3. Snap the box to `Array::grain()` — the **inner** chunk on a sharded array, the
@@ -234,6 +238,7 @@ bug documented above, and underflows. Revisit if that is fixed upstream.
 | `ngff::bad_omero_does_not_poison_the_parse` | a malformed colour must not cost the axes |
 | `ngff::loads_the_sample_dataset` | end-to-end load of a local dataset |
 | `ngff::roi_matches_the_full_read` | a streamed tile equals the same window of a full read |
+| `ngff::timepoint_picks_its_own_plane` | *(`#[ignore]`d, network)* `t` on a real tczyx store: two timepoints differ, and a tile matches the full read at that `t` |
 | `ngff::place_lands_every_voxel_where_the_full_array_has_it` | `Acc::place`'s row copies, over a full tczyx grid with a pinned axis and chunks clipping at every edge |
 
 `roi_matches_the_full_read` is the important one — it is what makes streaming safe, and

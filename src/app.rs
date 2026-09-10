@@ -284,14 +284,11 @@ impl Doc {
         self.t = 0;
         self.views = [View::default(); 3];
         self.cross = [0.5; 3];
-        // a flat image has nothing to orthoslice, and a stack is worth slicing
+        // Always open in 2D: Ortho needs all three axes at once, so it settles on a
+        // much coarser level. Let the user ask for it.
         if self.fresh {
             self.fresh = false;
-            self.mode = match (img.len_of(0, "z") > 1, self.mode) {
-                (false, Mode::Ortho) => Mode::Two,
-                (true, Mode::Two) => Mode::Ortho,
-                (_, m) => m,
-            };
+            self.mode = Mode::Two;
         }
         self.img = Some(img);
         self.load_base(ctx);
@@ -338,10 +335,13 @@ impl Doc {
             if !p.live {
                 continue;
             }
+            // `in_plane` and `cross` are indexed in view order (z, y, x); `r` is in
+            // ROI order (x, y, z), which is the reverse. Mixing the two left x
+            // untouched — so it stayed [0,1] and every load took the full plane width.
             let (h, v) = in_plane(a);
-            add(h, p.off[0], p.off[0] + p.scale[0]);
-            add(v, p.off[1], p.off[1] + p.scale[1]);
-            add([2, 1, 0][a], self.cross[a], self.cross[a]); // the slice normal
+            add(2 - h, p.off[0], p.off[0] + p.scale[0]);
+            add(2 - v, p.off[1], p.off[1] + p.scale[1]);
+            add(2 - a, self.cross[a], self.cross[a]); // the slice normal
         }
         for e in &mut r {
             if e[0] > e[1] {
@@ -865,6 +865,39 @@ impl Doc {
             .color(Color32::from_gray(130)),
         );
 
+        // What is actually on the GPU, and what the view is asking for. Both are the
+        // first thing to look at when the level stops improving as you zoom.
+        let mut dim = |t: String| {
+            ui.label(
+                RichText::new(t)
+                    .small()
+                    .color(Color32::from_gray(110)),
+            );
+        };
+        let lvl = self.detail.as_ref().map_or(self.base_level, |v| v.roi.level);
+        let arr = &img.levels[lvl].array;
+        // chunk shapes are in array-axis order; show them as x, y, z like everything else
+        let xyz = |v: &[usize]| {
+            let g = |n: &str| img.axis(n).map_or(1, |i| v[i]);
+            format!("{}×{}×{}", g("x"), g("y"), g("z"))
+        };
+        let d = img.dims(lvl);
+        let shard = (arr.grain() != arr.chunks.as_slice())
+            .then(|| format!(" · shard {}", xyz(&arr.chunks)))
+            .unwrap_or_default();
+        dim(format!(
+            "L{lvl} · shape {}×{}×{} · chunk {}{shard}",
+            d[0],
+            d[1],
+            d[2],
+            xyz(arr.grain())
+        ));
+        let v = self.visible_box();
+        dim(format!(
+            "in view x {:.3}–{:.3} · y {:.3}–{:.3} · z {:.3}–{:.3}",
+            v[0][0], v[0][1], v[1][0], v[1][1], v[2][0], v[2][1]
+        ));
+
         ui.separator();
         ui.label(RichText::new("Channels").strong());
         let nc = self.base.as_ref().map_or(img.channels.len(), |v| v.nc);
@@ -888,6 +921,8 @@ fn short(s: &str, n: usize) -> String {
     }
 }
 
+/// Horizontal and vertical axis of a slice view, as **view indices** (0 z, 1 y, 2 x) —
+/// the order `cross` and `views` use. Reverse them (`2 - i`) for ROI order (x, y, z).
 fn in_plane(axis: usize) -> (usize, usize) {
     match axis {
         0 => (2, 1), // XY: x horizontal, y vertical
@@ -955,7 +990,7 @@ impl App {
             scalebar: true,
             sync: true,
             seen: Default::default(),
-            mode: Mode::Ortho,
+            mode: Mode::Two,
             shooting: false,
             cols: vec![],
             rows: vec![],

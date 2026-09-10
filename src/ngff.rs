@@ -978,6 +978,54 @@ mod tests {
         println!("zoom  (u8 path)  {}", z.timing);
     }
 
+    /// `t` is pinned by axis *name*, never by position, and it must not leak into the
+    /// spatial ROI. Checked against a real tczyx store: the same spatial box at two
+    /// timepoints has to come back as two different planes, and each has to equal the
+    /// same window of a full read at that timepoint.
+    /// `cargo test --release timepoint_picks_its_own_plane -- --ignored --nocapture`
+    #[test]
+    #[ignore = "network"]
+    fn timepoint_picks_its_own_plane() {
+        let store = Store::Http(
+            "https://livingobjects.ebi.ac.uk/idr/zarr/v0.5/idr0051/\
+             180712_H2B_22ss_Courtney1_20180712-163837_p00_c00_preview.zarr"
+                .into(),
+        );
+        let img = pollster::block_on(load_image(&store, "")).unwrap();
+        assert_eq!(img.axes.join(""), "tczyx");
+        assert_eq!(img.len_of(0, "t"), 79);
+        assert_eq!(img.dims(0), [333, 333, 201]); // x, y, z — t and c are not in here
+
+        let cache = Arc::new(Mutex::new(Cache::default()));
+        let p = Arc::new(AtomicU32::new(0));
+        let load = |roi, fixed: Option<&[(f32, f32)]>| {
+            pollster::block_on(load_roi(&store, &img, roi, fixed, &cache, &p)).unwrap()
+        };
+        let plane = |t, origin, size| Roi {
+            level: 0,
+            t,
+            origin,
+            size,
+        };
+        // one z plane, whole x/y, at two well-separated timepoints
+        let a = load(plane(0, [0, 0, 100], [333, 333, 1]), None);
+        let b = load(plane(40, [0, 0, 100], [333, 333, 1]), Some(&a.range));
+        assert_eq!(a.data.len(), 333 * 333);
+        assert_ne!(a.data, b.data, "t=0 and t=40 returned the same voxels");
+
+        // and a tile of t=40 must equal that window of the full t=40 plane
+        let tile = load(plane(40, [100, 40, 100], [50, 30, 1]), Some(&a.range));
+        for y in 0..30 {
+            for x in 0..50 {
+                assert_eq!(
+                    b.data[(40 + y) * 333 + 100 + x],
+                    tile.data[y * 50 + x],
+                    "y{y} x{x}"
+                );
+            }
+        }
+    }
+
     /// v0.5 metadata goes through `ome_zarr_metadata`: axes, units and scales typed.
     #[test]
     fn parses_v0_5() {
