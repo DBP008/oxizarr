@@ -103,6 +103,8 @@ struct Doc {
     norm: Option<Vec<(f32, f32)>>,
 
     status: String,
+    /// Where the last streamed load's time went. Shown under the status line.
+    timing: String,
     visible: bool,
     base_level: usize,
     t: usize,
@@ -157,6 +159,7 @@ impl Doc {
             due: 0.0,
             norm: None,
             status: "reading…".into(),
+            timing: String::new(),
             visible: true,
             base_level: 0,
             t: 0,
@@ -748,6 +751,9 @@ impl Doc {
         ui.label(RichText::new(short(&self.title, 34)).strong())
             .on_hover_text(&self.title);
         ui.label(RichText::new(&self.status).small());
+        if !self.timing.is_empty() {
+            ui.label(RichText::new(&self.timing).small().weak());
+        }
         if self.busy_base || self.busy_detail {
             let p = self.progress.load(Ordering::Relaxed) as f32 / 100.0;
             let label = if self.busy_base {
@@ -1050,6 +1056,7 @@ impl App {
                         Ok(v) => {
                             self.gen += 1;
                             d.detail_gen = self.gen;
+                            d.timing = v.timing.clone();
                             d.detail = Some(Arc::new(v));
                         }
                         Err(e) => d.status = format!("Error: {e}"),

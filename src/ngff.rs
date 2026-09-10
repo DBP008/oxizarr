@@ -1,6 +1,6 @@
 //! OME-NGFF model: image discovery (plain image / HCS plate / bioformats2raw series),
 //! multiscales + omero metadata, and loading a region of interest into a 3D volume.
-use crate::store::Store;
+use crate::store::{now_ms, Store};
 use crate::zarr::Array;
 use ome_zarr_metadata as meta;
 use serde_json::Value;
@@ -149,6 +149,8 @@ pub struct Volume {
     pub nc: usize,
     pub data: Vec<u8>,
     pub range: Vec<(f32, f32)>,
+    /// Where the load's time went, for the status line.
+    pub timing: String,
 }
 
 /// Compressed chunks kept around so panning and scrubbing don't refetch.
@@ -548,6 +550,91 @@ pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
     })
 }
 
+/// The volume being filled: bytes once the quantisation range is known, floats on
+/// the one load that still has to discover it.
+enum Acc {
+    U8(Vec<u8>),
+    F32(Vec<f32>),
+}
+
+impl Acc {
+    /// Copies the in-bounds part of one decoded chunk into the packed volume, one
+    /// contiguous run of the fastest array axis at a time.
+    ///
+    /// `vals` is C-order over `eff`, so the last axis is contiguous at the source —
+    /// and in `tczyx` it is `x`, which is contiguous in the destination too, making
+    /// the run a straight slice copy. Walking rows instead of voxels is what keeps a
+    /// 24 M voxel ROI off the frame budget: the old odometer did a rank-length loop,
+    /// including an axis-name string match, for every single voxel.
+    #[allow(clippy::too_many_arguments)]
+    fn place(
+        &mut self,
+        vals: &[f32],
+        eff: &[usize],
+        base: &[usize], // global index of the chunk's origin, per axis
+        want: &[(usize, usize)],
+        ds: &[usize],
+        off: &[usize],
+        (plane, nc): (usize, usize), // sx * sy, and the channel count
+        q: &dyn Fn(f32, usize) -> u8,
+    ) {
+        let rank = eff.len();
+        if rank == 0 || vals.is_empty() {
+            return;
+        }
+        // the chunk's own index range that lies inside the ROI, per axis
+        let (mut lo, mut hi) = (vec![0usize; rank], vec![0usize; rank]);
+        for i in 0..rank {
+            lo[i] = want[i].0.saturating_sub(base[i]).min(eff[i]);
+            hi[i] = want[i].1.saturating_sub(base[i]).min(eff[i]);
+            if lo[i] >= hi[i] {
+                return; // this chunk misses the ROI entirely
+            }
+        }
+        let src: Vec<usize> = (0..rank).map(|i| eff[i + 1..].iter().product()).collect();
+        let fast = rank - 1;
+        let (dstep, n) = (ds[fast], hi[fast] - lo[fast]);
+        // 1 only in the pathological layout where the channel axis is the fastest
+        let cstep = usize::from(dstep == plane);
+        let mut idx = lo.clone();
+        loop {
+            let (mut d, mut s) = (0usize, 0usize);
+            for i in 0..rank {
+                d += (base[i] + idx[i] - off[i]) * ds[i];
+                s += idx[i] * src[i];
+            }
+            match self {
+                Acc::F32(v) if dstep == 1 => v[d..d + n].copy_from_slice(&vals[s..s + n]),
+                Acc::F32(v) => {
+                    for k in 0..n {
+                        v[d + k * dstep] = vals[s + k];
+                    }
+                }
+                Acc::U8(v) => {
+                    let mut c = (d / plane) % nc;
+                    for k in 0..n {
+                        v[d + k * dstep] = q(vals[s + k], c);
+                        c += cstep;
+                    }
+                }
+            }
+            // odometer over the outer axes; the fastest one was the run
+            let mut i = fast;
+            loop {
+                if i == 0 {
+                    return;
+                }
+                i -= 1;
+                idx[i] += 1;
+                if idx[i] < hi[i] {
+                    break;
+                }
+                idx[i] = lo[i];
+            }
+        }
+    }
+}
+
 /// Reads the chunks covering `roi` and packs them into a u8 volume.
 pub async fn load_roi(
     store: &Store,
@@ -569,7 +656,7 @@ pub async fn load_roi(
         return Err("empty region".into());
     }
 
-    let mut acc = vec![a.fill; sx * sy * sz * nc];
+    let nvox = sx * sy * sz * nc;
     // Axes we do not display (t, and anything unrecognised) are pinned to one index.
     let pin: Vec<Option<usize>> = (0..rank)
         .map(|i| match img.axes[i].as_str() {
@@ -591,6 +678,50 @@ pub async fn load_roi(
             }
         })
         .collect();
+    // Where each array axis lands in the packed volume: the destination index is
+    // `sum over axes of (global - off) * ds`, which is `layer = z * nc + c` written
+    // out. Resolving the axis names once here is what keeps them out of the inner
+    // loop — they used to be matched as strings per voxel.
+    let (ds, off): (Vec<usize>, Vec<usize>) = (0..rank)
+        .map(|i| match img.axes[i].as_str() {
+            "x" => (1, roi.origin[0]),
+            "y" => (sx, roi.origin[1]),
+            "z" => (sx * sy * nc, roi.origin[2]),
+            "c" => (sx * sy, 0),
+            _ => (0, 0), // pinned: contributes nothing, and spans one index
+        })
+        .unzip();
+
+    // Label ids must survive as ids: wrap them into the byte instead of rescaling,
+    // which is what a random colour table does with them anyway.
+    let is_label = img.is_label;
+    let quant = move |v: f32, (lo, hi): (f32, f32)| -> u8 {
+        if is_label {
+            v as i64 as u8
+        } else {
+            (((v - lo) / (hi - lo)).clamp(0.0, 1.0) * 255.0) as u8
+        }
+    };
+
+    // The quantisation range is locked from the first volume (`Doc::norm`), so every
+    // streaming load already knows it and can pack straight to u8: a quarter of the
+    // memory, and two fewer passes over the whole volume. Only the first load, which
+    // has to discover the range, needs the f32 accumulator.
+    let known: Option<Vec<(f32, f32)>> = fixed.map(|f| {
+        (0..nc)
+            .map(|c| if is_label { (0.0, 255.0) } else { f[c.min(f.len() - 1)] })
+            .collect()
+    });
+    let mut acc = match &known {
+        Some(r) => {
+            let mut v = vec![0u8; nvox];
+            for (p, plane) in v.chunks_mut(sx * sy).enumerate() {
+                plane.fill(quant(a.fill, r[p % nc]));
+            }
+            Acc::U8(v)
+        }
+        None => Acc::F32(vec![a.fill; nvox]),
+    };
 
     let mut chunk_ids: Vec<Vec<usize>> = vec![vec![]];
     for (i, &(lo, hi)) in want.iter().enumerate() {
@@ -605,11 +736,13 @@ pub async fn load_roi(
     let ck = store.name();
     let total = chunk_ids.len().max(1);
     let mut done = 0;
+    let (t0, mut t_fetch, mut t_decode, mut t_place) = (now_ms(), 0.0, 0.0, 0.0);
     // 16 requests in flight: a z-stack is hundreds of chunks, and one round trip each
     // makes remote stores unusable.
     for batch in chunk_ids.chunks(16) {
         progress.store((done * 100 / total) as u32, Ordering::Relaxed);
         done += batch.len();
+        let t = now_ms();
         let fetched = futures_util::future::join_all(batch.iter().map(|ci| {
             let key = format!("{pre}/{}", a.key(ci));
             let ck = format!("{ck}#{key}");
@@ -622,6 +755,7 @@ pub async fn load_roi(
             }
         }))
         .await;
+        t_fetch += now_ms() - t;
 
         for (ci, got) in batch.iter().zip(fetched) {
             let Some((key, raw, fresh)) = got else {
@@ -630,77 +764,71 @@ pub async fn load_roi(
             if fresh {
                 cache.lock().unwrap().insert(key, raw.clone());
             }
-            let vals = a.decode(ci, &raw)?;
-            let cs = a.clipped(ci); // decode() returns only the in-bounds box
-            let mut idx = vec![0usize; rank];
-            'elem: for v in vals {
-                let mut ok = true;
-                let (mut x, mut y, mut z, mut c) = (0, 0, 0, 0);
-                for i in 0..rank {
-                    let g = ci[i] * a.chunks[i] + idx[i];
-                    if g < want[i].0 || g >= want[i].1 {
-                        ok = false;
-                        break;
-                    }
-                    match img.axes[i].as_str() {
-                        "x" => x = g - roi.origin[0],
-                        "y" => y = g - roi.origin[1],
-                        "z" => z = g - roi.origin[2],
-                        "c" => c = g,
-                        _ => {}
-                    }
-                }
-                if ok {
-                    acc[((z * nc + c) * sy + y) * sx + x] = v;
-                }
-                // odometer over the chunk's shape
-                for i in (0..rank).rev() {
-                    idx[i] += 1;
-                    if idx[i] < cs[i] {
-                        continue 'elem;
-                    }
-                    idx[i] = 0;
-                }
-                break;
-            }
+            let t = now_ms();
+            let vals = a.decode(ci, &raw, &want)?;
+            let eff = a.clipped(ci); // decode() returns only the in-bounds box
+            t_decode += now_ms() - t;
+            let t = now_ms();
+            let base: Vec<usize> = (0..rank).map(|i| ci[i] * a.chunks[i]).collect();
+            acc.place(
+                &vals,
+                &eff,
+                &base,
+                &want,
+                &ds,
+                &off,
+                (sx * sy, nc),
+                &|v, c| quant(v, known.as_ref().map_or((0.0, 1.0), |r| r[c])),
+            );
+            t_place += now_ms() - t;
             // decoding is on the paint thread in the browser; let it paint
             crate::store::breathe().await;
         }
     }
 
-    // Per-channel data range, then quantise to u8 for a filterable texture everywhere.
-    let mut range = vec![(f32::INFINITY, f32::NEG_INFINITY); nc];
-    for (i, v) in acc.iter().enumerate() {
-        if v.is_finite() {
-            let r = &mut range[i / (sx * sy) % nc];
-            r.0 = r.0.min(*v);
-            r.1 = r.1.max(*v);
+    let t = now_ms();
+    let (data, range) = match acc {
+        Acc::U8(v) => (v, known.unwrap()),
+        Acc::F32(v) => {
+            // Per-channel data range, then quantise to u8 for a filterable texture.
+            // Channels are whole planes, so the plane counter gives the channel —
+            // no divide per voxel.
+            let mut range = vec![(f32::INFINITY, f32::NEG_INFINITY); nc];
+            for (p, plane) in v.chunks(sx * sy).enumerate() {
+                let r = &mut range[p % nc];
+                for x in plane {
+                    if x.is_finite() {
+                        r.0 = r.0.min(*x);
+                        r.1 = r.1.max(*x);
+                    }
+                }
+            }
+            for r in &mut range {
+                if !r.0.lt(&r.1) {
+                    *r = (0.0, 1.0); // empty or all-NaN channel
+                }
+            }
+            if is_label {
+                range.iter_mut().for_each(|r| *r = (0.0, 255.0));
+            }
+            let mut data = vec![0u8; nvox];
+            for (p, (dst, src)) in data.chunks_mut(sx * sy).zip(v.chunks(sx * sy)).enumerate() {
+                let r = range[p % nc];
+                for (o, x) in dst.iter_mut().zip(src) {
+                    *o = quant(*x, r);
+                }
+            }
+            (data, range)
         }
-    }
-    for r in &mut range {
-        if !r.0.lt(&r.1) {
-            *r = (0.0, 1.0); // empty or all-NaN channel
-        }
-    }
-    if let Some(f) = fixed {
-        for (r, f) in range.iter_mut().zip(f) {
-            *r = *f;
-        }
-    }
-    // label ids must survive as ids: wrap them into the byte instead of rescaling,
-    // which is what a random colour table does with them anyway
-    let data: Vec<u8> = if img.is_label {
-        range.iter_mut().for_each(|r| *r = (0.0, 255.0));
-        acc.iter().map(|v| *v as i64 as u8).collect()
-    } else {
-        acc.iter()
-            .enumerate()
-            .map(|(i, v)| {
-                let (lo, hi) = range[i / (sx * sy) % nc];
-                (((v - lo) / (hi - lo)).clamp(0.0, 1.0) * 255.0) as u8
-            })
-            .collect()
     };
+    let timing = format!(
+        "{:.0} ms — fetch {:.0} · decode {:.0} · place {:.0} · pack {:.0}",
+        now_ms() - t0,
+        t_fetch,
+        t_decode,
+        t_place,
+        now_ms() - t,
+    );
     progress.store(100, Ordering::Relaxed);
     Ok(Volume {
         roi,
@@ -708,12 +836,147 @@ pub async fn load_roi(
         nc,
         data,
         range,
+        timing,
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `Acc::place` copies rows, not voxels, and derives every index from the
+    /// precomputed axis tables. Drive it over a full tczyx grid — pinned t, an
+    /// interleaved channel axis, chunks that clip at every edge — and check each
+    /// voxel of the ROI against the value the source array holds there.
+    #[test]
+    fn place_lands_every_voxel_where_the_full_array_has_it() {
+        let axes = ["t", "c", "z", "y", "x"];
+        let shape = [3usize, 2, 5, 7, 11];
+        let chunks = [1usize, 2, 3, 4, 5];
+        let (rank, nc, t) = (5, 2, 1);
+        let origin = [2usize, 1, 1]; // x, y, z
+        let (sx, sy, sz) = (6usize, 5, 3);
+
+        // the value stored at a global position: its flat index in the whole array
+        let at = |g: [usize; 5]| ((((g[0] * 2 + g[1]) * 5 + g[2]) * 7 + g[3]) * 11 + g[4]) as f32;
+
+        // the same tables `load_roi` builds
+        let want: Vec<(usize, usize)> = (0..rank)
+            .map(|i| match axes[i] {
+                "x" => (origin[0], origin[0] + sx),
+                "y" => (origin[1], origin[1] + sy),
+                "z" => (origin[2], origin[2] + sz),
+                "c" => (0, nc),
+                _ => (t, t + 1),
+            })
+            .collect();
+        let (ds, off): (Vec<usize>, Vec<usize>) = (0..rank)
+            .map(|i| match axes[i] {
+                "x" => (1, origin[0]),
+                "y" => (sx, origin[1]),
+                "z" => (sx * sy * nc, origin[2]),
+                "c" => (sx * sy, 0),
+                _ => (0, 0),
+            })
+            .unzip();
+
+        let mut acc = Acc::F32(vec![f32::NAN; sx * sy * sz * nc]);
+        let mut bytes = Acc::U8(vec![0u8; sx * sy * sz * nc]);
+        let grid: Vec<usize> = (0..rank).map(|i| shape[i].div_ceil(chunks[i])).collect();
+        let mut ci = vec![0usize; rank];
+        loop {
+            let eff: Vec<usize> = (0..rank)
+                .map(|i| chunks[i].min(shape[i] - ci[i] * chunks[i]))
+                .collect();
+            let base: Vec<usize> = (0..rank).map(|i| ci[i] * chunks[i]).collect();
+            // the chunk's own voxels, C order over `eff`
+            let n: usize = eff.iter().product();
+            let vals: Vec<f32> = (0..n)
+                .map(|mut f| {
+                    let mut g = [0usize; 5];
+                    for i in (0..rank).rev() {
+                        g[i] = base[i] + f % eff[i];
+                        f /= eff[i];
+                    }
+                    at(g)
+                })
+                .collect();
+            let ident = |v: f32, _: usize| v as i64 as u8;
+            acc.place(&vals, &eff, &base, &want, &ds, &off, (sx * sy, nc), &ident);
+            bytes.place(&vals, &eff, &base, &want, &ds, &off, (sx * sy, nc), &ident);
+            let mut i = rank;
+            loop {
+                if i == 0 {
+                    break;
+                }
+                i -= 1;
+                ci[i] += 1;
+                if ci[i] < grid[i] {
+                    break;
+                }
+                ci[i] = 0;
+            }
+            if ci.iter().all(|&c| c == 0) {
+                break;
+            }
+        }
+
+        let (Acc::F32(got), Acc::U8(got8)) = (&acc, &bytes) else {
+            unreachable!()
+        };
+        for z in 0..sz {
+            for c in 0..nc {
+                for y in 0..sy {
+                    for x in 0..sx {
+                        let w = at([t, c, origin[2] + z, origin[1] + y, origin[0] + x]);
+                        let i = ((z * nc + c) * sy + y) * sx + x;
+                        assert_eq!(got[i], w, "z{z} c{c} y{y} x{x}");
+                        assert_eq!(got8[i], w as i64 as u8, "byte z{z} c{c} y{y} x{x}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Not a test — a stopwatch. Hits a real IDR store, then loads the same ROI a
+    /// second time off the warm chunk cache so the printed decode/place numbers are
+    /// pure CPU. Run it on both sides of a change:
+    /// `cargo test --release loader_stopwatch -- --ignored --nocapture`
+    #[test]
+    #[ignore = "network"]
+    fn loader_stopwatch() {
+        let url = std::env::var("BENCH_STORE").unwrap_or_else(|_| {
+            "https://livingobjects.ebi.ac.uk/idr/zarr/v0.5/idr0062A/6001240_labels.zarr".into()
+        });
+        let store = Store::Http(url);
+        let img = pollster::block_on(load_image(&store, "")).unwrap();
+        let d = img.dims(0);
+        println!("axes {} · level 0 {:?}", img.axes.join(""), d);
+        let roi = Roi {
+            level: 0,
+            t: 0,
+            origin: [0; 3],
+            size: d,
+        };
+        let cache = Arc::new(Mutex::new(Cache::default()));
+        let p = Arc::new(AtomicU32::new(0));
+        let cold = pollster::block_on(load_roi(&store, &img, roi, None, &cache, &p)).unwrap();
+        println!("cold  (f32 path) {}", cold.timing);
+        let warm =
+            pollster::block_on(load_roi(&store, &img, roi, Some(&cold.range), &cache, &p)).unwrap();
+        println!("warm  (u8 path)  {}", warm.timing);
+
+        // what a zoomed-in pan actually asks for: one corner of each shard
+        let zoom = Roi {
+            level: 0,
+            t: 0,
+            origin: [0, 0, 0],
+            size: [128, 128, d[2]],
+        };
+        let z = pollster::block_on(load_roi(&store, &img, zoom, Some(&cold.range), &cache, &p))
+            .unwrap();
+        println!("zoom  (u8 path)  {}", z.timing);
+    }
 
     /// v0.5 metadata goes through `ome_zarr_metadata`: axes, units and scales typed.
     #[test]

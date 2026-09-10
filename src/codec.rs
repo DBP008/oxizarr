@@ -12,6 +12,30 @@ pub fn zstd(src: &[u8]) -> Result<Vec<u8>, String> {
     drain(ruzstd::decoding::StreamingDecoder::new(src).map_err(|e| e.to_string())?)
 }
 
+thread_local! {
+    static DEC: std::cell::RefCell<ruzstd::decoding::FrameDecoder> =
+        std::cell::RefCell::new(ruzstd::decoding::FrameDecoder::new());
+}
+
+/// Appends one decompressed zstd frame of known size to `out`.
+///
+/// ruzstd allocates its window and scratch buffers on first use and reuses them on
+/// `reset`, so one decoder per thread is far cheaper than the `StreamingDecoder` per
+/// block that `zstd` creates — a single shard here holds thousands of blocks, and
+/// that allocation was most of the decode time.
+pub fn zstd_into(src: &[u8], want: usize, out: &mut Vec<u8>) -> Result<(), String> {
+    out.reserve(want);
+    if DEC
+        .with(|d| d.borrow_mut().decode_all_to_vec(src, out))
+        .is_ok()
+    {
+        return Ok(());
+    }
+    // the block header lied about the size: fall back to growing the output
+    out.extend_from_slice(&zstd(src)?);
+    Ok(())
+}
+
 pub fn gzip(src: &[u8]) -> Result<Vec<u8>, String> {
     drain(flate2::read::MultiGzDecoder::new(src))
 }
@@ -95,13 +119,15 @@ pub fn blosc(src: &[u8]) -> Result<Vec<u8>, String> {
                 block.extend_from_slice(raw); // stored uncompressed
                 continue;
             }
-            block.extend_from_slice(&match flags >> 5 {
+            match flags >> 5 {
                 0 => return Err("blosc: blosclz not supported (use zstd/lz4/zlib)".into()),
-                1 => lz4_flex::block::decompress(raw, neblock).map_err(|e| e.to_string())?,
-                3 => zlib(raw)?,
-                4 => zstd(raw)?,
+                1 => block.extend_from_slice(
+                    &lz4_flex::block::decompress(raw, neblock).map_err(|e| e.to_string())?,
+                ),
+                3 => block.extend_from_slice(&zlib(raw)?),
+                4 => zstd_into(raw, neblock, &mut block)?,
                 c => return Err(format!("blosc: compressor format {c} not supported")),
-            });
+            }
         }
         // byte shuffle is a no-op at typesize 1, but bit shuffle is not; and blosc
         // leaves a block alone unless it holds a whole number of 8-element groups

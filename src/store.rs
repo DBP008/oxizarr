@@ -106,12 +106,7 @@ pub mod wasm_fs {
 pub async fn breathe() {
     use std::cell::Cell;
     thread_local!(static LAST: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) });
-    let clock = || {
-        web_sys::window()
-            .and_then(|w| w.performance())
-            .map_or(0.0, |p| p.now())
-    };
-    if clock() - LAST.with(|l| l.get()) < 8.0 {
+    if now_ms() - LAST.with(|l| l.get()) < 8.0 {
         return;
     }
     let p = js_sys::Promise::new(&mut |res, _| {
@@ -120,8 +115,24 @@ pub async fn breathe() {
         }
     });
     let _ = wasm_bindgen_futures::JsFuture::from(p).await;
-    LAST.with(|l| l.set(clock()));
+    LAST.with(|l| l.set(now_ms()));
 }
 
 #[cfg(not(target_arch = "wasm32"))]
 pub async fn breathe() {}
+
+/// A monotonic-enough millisecond clock, for timing the loader on both targets.
+#[cfg(target_arch = "wasm32")]
+pub fn now_ms() -> f64 {
+    web_sys::window()
+        .and_then(|w| w.performance())
+        .map_or(0.0, |p| p.now())
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub fn now_ms() -> f64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0.0, |d| d.as_secs_f64() * 1e3)
+}

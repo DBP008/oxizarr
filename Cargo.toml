@@ -31,4 +31,4 @@ web-sys = { version = "0.3", features = ["Window", "Performance", "Navigator", "
 console_error_panic_hook = "0.1"
 
 [profile.release]
-opt-level = 2
+opt-level = 3

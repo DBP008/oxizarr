@@ -82,6 +82,48 @@ when exceeded (`ponytail:` marked; an LRU only pays if it thrashes).
 from the first volume of an image (`Doc::norm`) so a timelapse does not auto-level and
 flicker. Label images skip rescaling entirely: `v as i64 as u8` keeps ids as ids.
 
+Because the range is locked, every load *after* the first already knows it, and
+`load_roi` packs straight to `u8` (`Acc::U8`). Only the first load needs `Acc::F32` and
+the two extra passes that discover the range. On the streaming path that is a quarter
+of the memory and two fewer passes over the whole volume.
+
+### Where a load's time goes
+
+Measure, do not guess: `Volume::timing` is shown under the status line, and
+
+```sh
+cargo test --release loader_stopwatch -- --ignored --nocapture
+```
+
+times a real IDR store cold, warm (u8 path) and zoomed. On `idr0062A/6001240_labels`
+(271×275×236, 2 channels, sharded zstd) a warm full-level-0 load is **~1.96 s, of which
+~1.6 s is zstd**. Everything else — chunk assembly, the scatter into the volume,
+quantisation — is under 200 ms put together. **Decompression is the loader.**
+
+Three things follow, and they are why the per-voxel work was worth removing first:
+
+* **Nothing walks voxels any more.** `Array::plain`, `Array::unshard` and `Acc::place`
+  all copy *runs* of the fastest axis. Each used to run a rank-length loop per voxel —
+  `Acc::place`'s even matched axis names as strings in there.
+* **`Array::decode` takes the ROI** and skips inner chunks the caller never asked for.
+  A shard is 512² of 256² inner chunks; a zoomed view touching one corner used to
+  inflate all four. That alone is why the zoom case below is 5.8× faster.
+* **One `ruzstd::FrameDecoder` per thread**, reused (`codec::zstd_into`). It allocates
+  its window buffers once instead of per block. Worth ~6%, not more — ruzstd simply
+  runs at ~145 MB/s.
+
+Measured against the commit before this work, same `opt-level`, same machine:
+
+| | before | after |
+| --- | --- | --- |
+| cold full level 0 | 4010 ms | 2690 ms |
+| warm full level 0 | 3316 ms | 1957 ms |
+| warm zoomed ROI | 2726 ms | **471 ms** |
+
+Note that v0.4 and v0.1 stores behave completely differently: unsharded, thousands of
+small chunks, and **fetch-dominated** (a v0.4 load measured 12.3 s, of which 11.8 s was
+network). Nothing CPU-side helps those.
+
 ## The document model
 
 `Doc` is one open image: its store, pyramid, streaming state, mode, camera, crosshair,
@@ -189,8 +231,14 @@ bug documented above, and underflows. Revisit if that is fixed upstream.
 | `ngff::bad_omero_does_not_poison_the_parse` | a malformed colour must not cost the axes |
 | `ngff::loads_the_sample_dataset` | end-to-end load of a local dataset |
 | `ngff::roi_matches_the_full_read` | a streamed tile equals the same window of a full read |
+| `ngff::place_lands_every_voxel_where_the_full_array_has_it` | `Acc::place`'s row copies, over a full tczyx grid with a pinned axis and chunks clipping at every edge |
 
-The last one is the important one — it is what makes streaming safe.
+`roi_matches_the_full_read` is the important one — it is what makes streaming safe, and
+it covers both accumulators at once: the full read takes the `f32` path, the tile takes
+the `u8` one, and their bytes must match.
+
+`ngff::loader_stopwatch` is `#[ignore]`d because it hits the network. It is a stopwatch,
+not an assertion — run it on both sides of a change.
 
 Two tests read a dataset from a sibling `ome-ngff-holoviews` checkout. If that moves,
 they fail; the paths are at the top of `ngff::tests`.
@@ -207,7 +255,21 @@ uv run --with playwright python shot.py "http://localhost:8731/dist/#<store url>
 
 with `--enable-unsafe-swiftshader --use-angle=swiftshader`, which exercises the **WebGL2
 fallback** path (headless chromium has no WebGPU). Sweeping the IDR v0.5 catalog plus a
-v0.4 and a v0.1 dataset is how every format bug above was found.
+v0.4 and a v0.1 dataset is how every format bug above was found. The catalog is at
+<https://idr.github.io/ome-ngff-samples/>; the three usually worth a pass are
+
+```
+https://livingobjects.ebi.ac.uk/idr/zarr/v0.5/idr0062A/6001240_labels.zarr   # sharded, labels
+https://livingobjects.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001247.zarr          # unsharded, labels
+https://livingobjects.ebi.ac.uk/idr/zarr/v0.1/179706.zarr                    # pre-0.4, 329 t
+```
+
+`shot.py` echoes the console and exits non-zero if the page logged an error. A handful
+of 404s is normal — that is how bioformats2raw series and label paths are probed.
+
+For a rendering change, build the previous commit to a second `--dist` and diff the
+canvas region of the two screenshots; the loader rewrite above was checked that way
+against `idr0062A/6001240_labels` and came out pixel-identical.
 
 **If `trunk serve` is running in another terminal it rebuilds `dist/` underneath you**,
 which blanks test pages and causes intermittent `No such file or directory` build
@@ -218,6 +280,16 @@ failures. Build to a private `--dist` directory instead of fighting it.
 Marked with `ponytail:` in the source where they sit:
 
 * Cache eviction is all-or-nothing.
+* **Decompression is single-threaded and is ~85% of a load.** `ruzstd` runs at about
+  145 MB/s; libzstd would do 5–10× that but needs a C toolchain, which is the whole
+  reason for [Why no zarrs](#why-not-zarrs). The work is embarrassingly parallel per
+  chunk, so the real fix is threads — `wasm-bindgen-rayon` over the chunk loop. That
+  costs a nightly toolchain (`-Z build-std`, `+atomics,+bulk-memory,+mutable-globals`)
+  and COOP/COEP cross-origin isolation, and under `COEP: require-corp` every remote
+  store must serve CORS or CORP headers or the fetch fails outright — in a viewer whose
+  point is pasting arbitrary URLs, that is a functional regression traded for speed.
+  Deliberately not taken. Revisit if a pure-Rust zstd gets fast, or if the deployment
+  is ever a known-good origin.
 * `bitunshuffle` is a scalar bit loop, ~2 ms per 256 KB chunk.
 * Zarr v2 filters, blosclz, and alpha-composited 3D are not implemented.
 * The coarsest pyramid level must fit in one 3D texture.

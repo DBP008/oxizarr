@@ -3,6 +3,15 @@
 use crate::codec;
 use serde_json::Value;
 
+/// C-order strides for a shape: the last axis is contiguous.
+fn strides(shape: &[usize]) -> Vec<usize> {
+    let mut s = vec![1usize; shape.len()];
+    for i in (0..shape.len().saturating_sub(1)).rev() {
+        s[i] = s[i + 1] * shape[i + 1];
+    }
+    s
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum DType {
     U8,
@@ -252,41 +261,61 @@ impl Array {
 
     /// Decodes chunk `ci`, returning only the part that lies inside the array,
     /// in C order over `self.clipped(ci)`.
-    pub fn decode(&self, ci: &[usize], raw: &[u8]) -> Result<Vec<f32>, String> {
+    /// `want` is the voxel range the caller actually needs, per array axis. It only
+    /// matters for shards: skipping the inner chunks a ROI never touches is the
+    /// difference between inflating a whole 512² shard and inflating one 256² corner
+    /// of it, and inflation is most of what a load costs.
+    pub fn decode(
+        &self,
+        ci: &[usize],
+        raw: &[u8],
+        want: &[(usize, usize)],
+    ) -> Result<Vec<f32>, String> {
         let eff = self.clipped(ci);
         if eff.is_empty() || eff.contains(&0) {
             return Ok(vec![]);
         }
         match &self.shard {
             None => self.plain(&self.chain.decode(raw)?, &eff),
-            Some(sh) => self.unshard(sh, raw, &eff),
+            Some(sh) => {
+                // `want` in this chunk's own coordinates
+                let local: Vec<(usize, usize)> = (0..eff.len())
+                    .map(|i| {
+                        let g = ci[i] * self.chunks[i];
+                        (
+                            want[i].0.saturating_sub(g).min(eff[i]),
+                            want[i].1.saturating_sub(g).min(eff[i]),
+                        )
+                    })
+                    .collect();
+                self.unshard(sh, raw, &eff, &local)
+            }
         }
-    }
-
-    fn read_at(&self, bytes: &[u8], i: usize, big: bool) -> Result<f32, String> {
-        let sz = self.dtype.size();
-        let b = bytes
-            .get(i * sz..(i + 1) * sz)
-            .ok_or("chunk shorter than its shape")?;
-        Ok(self.dtype.read(b, big))
     }
 
     /// Pulls the in-bounds box out of a full (fill-padded) chunk buffer.
     fn plain(&self, bytes: &[u8], eff: &[usize]) -> Result<Vec<f32>, String> {
         let rank = self.chunks.len();
-        let n: usize = eff.iter().product();
-        let mut out = Vec::with_capacity(n);
+        let mut out = vec![0.0f32; eff.iter().product()];
+        let (sz, big) = (self.dtype.size(), self.chain.big);
+        // C order, so the last axis is contiguous in the buffer and in `out` alike:
+        // convert it a row at a time instead of recomputing a flat index per voxel.
+        let (si, di) = (strides(&self.chunks), strides(eff));
+        let (last, run) = (rank - 1, eff[rank - 1]);
         let mut idx = vec![0usize; rank];
-        'v: loop {
-            let mut flat = 0usize;
-            for (c, i) in self.chunks.iter().zip(&idx) {
-                flat = flat * c + i;
+        'rows: loop {
+            let src: usize = (0..rank).map(|i| idx[i] * si[i]).sum();
+            let dst: usize = (0..rank).map(|i| idx[i] * di[i]).sum();
+            let row = bytes
+                .get(src * sz..(src + run) * sz)
+                .ok_or("chunk shorter than its shape")?;
+            for (o, b) in out[dst..dst + run].iter_mut().zip(row.chunks_exact(sz)) {
+                *o = self.dtype.read(b, big);
             }
-            out.push(self.read_at(bytes, flat, self.chain.big)?);
-            for i in (0..rank).rev() {
+            for i in (0..last).rev() {
                 idx[i] += 1;
                 if idx[i] < eff[i] {
-                    continue 'v;
+                    continue 'rows;
                 }
                 idx[i] = 0;
             }
@@ -295,7 +324,13 @@ impl Array {
     }
 
     /// Expands a shard by decoding the inner chunks that reach into the array.
-    fn unshard(&self, sh: &Shard, raw: &[u8], eff: &[usize]) -> Result<Vec<f32>, String> {
+    fn unshard(
+        &self,
+        sh: &Shard,
+        raw: &[u8],
+        eff: &[usize],
+        want: &[(usize, usize)],
+    ) -> Result<Vec<f32>, String> {
         let rank = self.chunks.len();
         let grid: Vec<usize> = self
             .chunks
@@ -328,8 +363,10 @@ impl Array {
                 base[i] = rem % grid[i] * sh.inner[i];
                 rem /= grid[i];
             }
-            if (0..rank).any(|i| base[i] >= eff[i]) {
-                continue; // entirely outside the array
+            if (0..rank)
+                .any(|i| base[i] >= want[i].1 || base[i] + sh.inner[i] <= want[i].0)
+            {
+                continue; // outside the array, or outside what the caller asked for
             }
             let (a, b) = (off as usize, (off + len) as usize);
             let bytes = sh
@@ -340,18 +377,22 @@ impl Array {
             let lim: Vec<usize> = (0..rank)
                 .map(|i| sh.inner[i].min(eff[i] - base[i]))
                 .collect();
-            let (mut si, mut di) = (vec![1usize; rank], vec![1usize; rank]);
-            for i in (0..rank - 1).rev() {
-                si[i] = si[i + 1] * sh.inner[i + 1];
-                di[i] = di[i + 1] * eff[i + 1];
-            }
+            let (si, di) = (strides(&sh.inner), strides(eff));
             let dst0: usize = (0..rank).map(|i| base[i] * di[i]).sum();
+            let (sz, big) = (self.dtype.size(), sh.codecs.big);
+            let run = lim[rank - 1];
             let mut sub = vec![0usize; rank];
             'e: loop {
                 let src: usize = (0..rank).map(|i| sub[i] * si[i]).sum();
                 let dst: usize = dst0 + (0..rank).map(|i| sub[i] * di[i]).sum::<usize>();
-                out[dst] = self.read_at(&bytes, src, sh.codecs.big)?;
-                for i in (0..rank).rev() {
+                let row = bytes
+                    .get(src * sz..(src + run) * sz)
+                    .ok_or("chunk shorter than its shape")?;
+                for (o, b) in out[dst..dst + run].iter_mut().zip(row.chunks_exact(sz)) {
+                    *o = self.dtype.read(b, big);
+                }
+                // the last axis was the run, so the odometer skips it
+                for i in (0..rank - 1).rev() {
                     sub[i] += 1;
                     if sub[i] < lim[i] {
                         continue 'e;
@@ -368,6 +409,11 @@ impl Array {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// "everything", for the tests that read a chunk whole.
+    fn whole(a: &Array) -> Vec<(usize, usize)> {
+        a.shape.iter().map(|&n| (0, n)).collect()
+    }
     const DS: &str = "/home/davide.panzeri/Documents/ome-ngff-holoviews/QEHF1_CC307-1_H9c2_Hoechst_DHAP_A43-5_1-3um_358x163.imzml_deconvolved.ome.zarr/0";
 
     /// A hand-built 4x4 shard of 2x2 inner chunks, one of them empty.
@@ -406,7 +452,7 @@ mod tests {
         }
         data.extend_from_slice(&index); // index_location defaults to "end"
 
-        let v = a.decode(&[0, 0], &data).unwrap();
+        let v = a.decode(&[0, 0], &data, &whole(&a)).unwrap();
         #[rustfmt::skip]
         let want = [
             1.0, 2.0, 5.0, 6.0,
@@ -432,7 +478,7 @@ mod tests {
         assert_eq!(a.clipped(&[0, 0]), vec![3, 2]);
         let raw: Vec<u8> = (0..16).collect(); // full 4x4 chunk, row-major
         assert_eq!(
-            a.decode(&[0, 0], &raw).unwrap(),
+            a.decode(&[0, 0], &raw, &whole(&a)).unwrap(),
             [0.0, 1.0, 4.0, 5.0, 8.0, 9.0]
         );
     }
@@ -446,7 +492,7 @@ mod tests {
         assert_eq!(a.shape, vec![26, 3, 163, 358]);
         assert_eq!(a.key(&[0, 1, 0, 0]), "c/0/1/0/0");
         let raw = std::fs::read(format!("{DS}/{}", a.key(&[0, 0, 0, 0]))).unwrap();
-        let v = a.decode(&[0, 0, 0, 0], &raw).unwrap();
+        let v = a.decode(&[0, 0, 0, 0], &raw, &whole(&a)).unwrap();
         assert_eq!(v.len(), 163 * 358);
         let (mn, mx) = v
             .iter()
