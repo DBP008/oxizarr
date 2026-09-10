@@ -5,7 +5,7 @@ use crate::zarr::Array;
 use ome_zarr_metadata as meta;
 use serde_json::Value;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
 pub const MAX_CHANNELS: usize = 16;
@@ -163,30 +163,139 @@ pub struct Volume {
 /// memcpy to hand out.
 #[derive(Default)]
 pub struct Cache {
-    map: HashMap<String, Arc<Vec<u8>>>,
+    map: HashMap<String, (u64, Arc<Vec<u8>>)>,
     bytes: usize,
-    vols: HashMap<String, Arc<Volume>>,
+    vols: HashMap<String, (u64, Arc<Volume>)>,
     vol_bytes: usize,
+    /// Bumped on every touch; the entry holding the lowest one is the least recent.
+    tick: u64,
+}
+
+/// Cache budgets, in bytes: compressed chunks, then decoded volumes.
+///
+/// The browser is the tight target. wasm32 has a 4 GB address space no matter how much
+/// RAM the machine has, `memory.grow` never gives any back, and one open image already
+/// wants ~250 MB resident with a ~200 MB spike (`Acc::F32`) during its first load. So
+/// the budget is scaled by `navigator.deviceMemory`, which reports RAM in GB rounded
+/// to a power of two and capped at 8 — the one hint a page gets. Missing (Firefox,
+/// Safari) reads as the 4 GB baseline, and the factor is clamped either way: a big
+/// machine still has the same 4 GB of address space to fragment.
+///
+/// Native has neither cap, so it just takes the top of the range.
+fn budgets() -> (usize, usize) {
+    static B: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    *B.get_or_init(|| {
+        let f = device_memory_gb() / 4.0;
+        let f = f.clamp(0.5, 2.0);
+        (
+            (256.0 * f) as usize * (1 << 20),
+            (192.0 * f) as usize * (1 << 20),
+        )
+    })
+}
+
+#[cfg(target_arch = "wasm32")]
+fn device_memory_gb() -> f64 {
+    web_sys::window()
+        .and_then(|w| js_sys::Reflect::get(&w.navigator(), &"deviceMemory".into()).ok())
+        .and_then(|v| v.as_f64())
+        .filter(|g| *g > 0.0)
+        .unwrap_or(4.0)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+fn device_memory_gb() -> f64 {
+    8.0
+}
+
+/// Drops the least recently used entries until `bytes` is back under three quarters
+/// of `budget` — evicting only down to the line would evict again on the next insert.
+///
+/// ponytail: sorts the keys on overflow instead of keeping a linked list. Eviction is
+/// rare and a load is thousands of times more expensive; revisit if it shows up.
+fn evict<V>(
+    map: &mut HashMap<String, (u64, V)>,
+    bytes: &mut usize,
+    budget: usize,
+    size: impl Fn(&V) -> usize,
+) {
+    if *bytes <= budget {
+        return;
+    }
+    let mut by_age: Vec<(u64, String)> = map.iter().map(|(k, v)| (v.0, k.clone())).collect();
+    by_age.sort_unstable();
+    for (_, k) in by_age {
+        if *bytes <= budget / 4 * 3 {
+            break;
+        }
+        if let Some((_, v)) = map.remove(&k) {
+            *bytes -= size(&v);
+        }
+    }
 }
 
 impl Cache {
-    // ponytail: drop everything once over budget. An LRU only pays off if this thrashes.
+    /// A hit counts as a use: prefetching neighbours would otherwise age out the
+    /// chunks the view is actually made of.
+    fn get(&mut self, key: &str) -> Option<Arc<Vec<u8>>> {
+        self.tick += 1;
+        let t = self.tick;
+        let e = self.map.get_mut(key)?;
+        e.0 = t;
+        Some(e.1.clone())
+    }
+
     fn insert(&mut self, key: String, v: Arc<Vec<u8>>) {
-        if self.bytes > 96 << 20 {
-            self.map.clear();
-            self.bytes = 0;
-        }
+        self.tick += 1;
         self.bytes += v.len();
-        self.map.insert(key, v);
+        if let Some((_, old)) = self.map.insert(key, (self.tick, v)) {
+            self.bytes -= old.len();
+        }
+        evict(&mut self.map, &mut self.bytes, budgets().0, |v| v.len());
+    }
+
+    fn get_vol(&mut self, key: &str) -> Option<Arc<Volume>> {
+        self.tick += 1;
+        let t = self.tick;
+        let e = self.vols.get_mut(key)?;
+        e.0 = t;
+        Some(e.1.clone())
     }
 
     fn put_vol(&mut self, key: String, v: Arc<Volume>) {
-        if self.vol_bytes > 64 << 20 {
-            self.vols.clear();
-            self.vol_bytes = 0;
-        }
+        self.tick += 1;
         self.vol_bytes += v.data.len();
-        self.vols.insert(key, v);
+        if let Some((_, old)) = self.vols.insert(key, (self.tick, v)) {
+            self.vol_bytes -= old.data.len();
+        }
+        evict(&mut self.vols, &mut self.vol_bytes, budgets().1, |v| v.data.len());
+    }
+
+    /// Fill against budget for both halves, for the Dev panel.
+    pub fn dev_line(&self) -> String {
+        let mb = |b: usize| b as f32 / (1 << 20) as f32;
+        let (c, v) = budgets();
+        format!(
+            "cache · chunks {:.0}/{:.0} MB · volumes {:.0}/{:.0} MB · {} GB device",
+            mb(self.bytes),
+            mb(c),
+            mb(self.vol_bytes),
+            mb(v),
+            device_memory_gb(),
+        )
+    }
+
+    #[cfg(test)]
+    fn clear_vols(&mut self) {
+        self.vols.clear();
+        self.vol_bytes = 0;
+    }
+
+    #[cfg(test)]
+    fn clear_all(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
+        self.clear_vols();
     }
 }
 
@@ -678,7 +787,7 @@ async fn cached_get(
     key: &str,
     span: Option<(i64, usize)>,
 ) -> Option<Arc<Vec<u8>>> {
-    if let Some(v) = cache.lock().unwrap().map.get(&ckey).cloned() {
+    if let Some(v) = cache.lock().unwrap().get(&ckey) {
         return Some(v);
     }
     let b = Arc::new(match span {
@@ -712,7 +821,7 @@ async fn fetch_chunk(
     let whole = format!("{prefix}#{key}");
     let full = || cached_get(store, cache, whole.clone(), key, None);
     // a shard already in the cache beats any number of range requests
-    if let Some(v) = cache.lock().unwrap().map.get(&whole).cloned() {
+    if let Some(v) = cache.lock().unwrap().get(&whole) {
         return Some(Raw::Whole(v));
     }
     let Some(span) = a.index_span().filter(|_| a.worth_ranging(ci, want)) else {
@@ -735,11 +844,7 @@ async fn fetch_chunk(
         .iter()
         .copied()
         .filter(|(s, ..)| {
-            !cache
-                .lock()
-                .unwrap()
-                .map
-                .contains_key(&format!("{whole}#{s}"))
+            cache.lock().unwrap().get(&format!("{whole}#{s}")).is_none()
         })
         .collect();
     miss.sort_by_key(|p| p.1);
@@ -769,13 +874,93 @@ async fn fetch_chunk(
     if got.iter().any(|g| g.is_none()) {
         return full().await.map(Raw::Whole);
     }
-    let c = cache.lock().unwrap();
+    let mut c = cache.lock().unwrap();
     Some(Raw::Parts(
         parts
             .iter()
-            .filter_map(|(s, ..)| Some((*s, c.map.get(&format!("{whole}#{s}"))?.clone())))
+            .filter_map(|(s, ..)| Some((*s, c.get(&format!("{whole}#{s}"))?)))
             .collect(),
     ))
+}
+
+/// Voxel range each array axis needs for `roi`. Axes we do not display (`t`, and
+/// anything unrecognised) are pinned to one index.
+fn want_of(img: &Image, a: &Array, roi: &Roi, nc: usize) -> Vec<(usize, usize)> {
+    (0..a.shape.len())
+        .map(|i| match img.axes[i].as_str() {
+            "x" => (roi.origin[0], roi.origin[0] + roi.size[0]),
+            "y" => (roi.origin[1], roi.origin[1] + roi.size[1]),
+            "z" => (roi.origin[2], roi.origin[2] + roi.size[2]),
+            "c" => (0, nc),
+            "t" => {
+                let p = roi.t.min(a.shape[i].saturating_sub(1));
+                (p, p + 1)
+            }
+            _ => (0, 1),
+        })
+        .collect()
+}
+
+/// The chunk grid coordinates covering `want`.
+fn chunk_ids(a: &Array, want: &[(usize, usize)]) -> Vec<Vec<usize>> {
+    let mut ids: Vec<Vec<usize>> = vec![vec![]];
+    for (i, &(lo, hi)) in want.iter().enumerate() {
+        let range: Vec<usize> = (lo / a.chunks[i]..hi.div_ceil(a.chunks[i])).collect();
+        ids = ids
+            .iter()
+            .flat_map(|p| range.iter().map(move |r| [p.clone(), vec![*r]].concat()))
+            .collect();
+    }
+    ids
+}
+
+/// Warms the chunk cache for a region the view has not asked for yet — the next z
+/// slab, the pane one pan to the left, the next timepoint.
+///
+/// Bytes only, never decoded: decompression is ~85% of a load and runs on the thread
+/// that paints in the browser, so speculatively inflating a neighbour would cost more
+/// than the wait it saves. What it removes is the round trip, which is what a v0.4
+/// store is made of. Chunks the current view shares are already cached, so a
+/// neighbour costs only its new edge.
+///
+/// `stop` is set the moment a real load starts; a prefetch is always the thing that
+/// gives way.
+pub async fn prefetch(
+    store: &Store,
+    img: &Image,
+    roi: Roi,
+    cache: &Arc<Mutex<Cache>>,
+    stop: &AtomicBool,
+) {
+    let Some(lv) = img.levels.get(roi.level) else {
+        return;
+    };
+    let (a, pre) = (&lv.array, join(&img.prefix, &lv.path));
+    // already loaded whole: the volume cache answers it without touching the network
+    if cache
+        .lock()
+        .unwrap()
+        .vols
+        .contains_key(&format!("{}#{pre}#{roi:?}", store.name()))
+    {
+        return;
+    }
+    let nc = img.len_of(roi.level, "c").min(MAX_CHANNELS);
+    let want = want_of(img, a, &roi, nc);
+    let ck = store.name();
+    // half the batch size of a real load: this is background traffic
+    for batch in chunk_ids(a, &want).chunks(8) {
+        if stop.load(Ordering::Relaxed) {
+            return;
+        }
+        let (ck, want) = (&ck, &want);
+        futures_util::future::join_all(batch.iter().map(|ci| {
+            let key = format!("{pre}/{}", a.key(ci));
+            async move { fetch_chunk(store, a, cache, ck, &key, ci, want).await }
+        }))
+        .await;
+        crate::store::breathe().await;
+    }
 }
 
 /// Reads the chunks covering `roi` and packs them into a u8 volume.
@@ -801,7 +986,7 @@ pub async fn load_roi(
     // Same store, same image, same box: hand back the packed bytes. `fixed` has to
     // agree, since it is what the voxels were quantised against.
     let vk = format!("{}#{pre}#{roi:?}", store.name());
-    if let Some(v) = cache.lock().unwrap().vols.get(&vk).cloned() {
+    if let Some(v) = cache.lock().unwrap().get_vol(&vk) {
         if fixed.is_none_or(|f| f[..v.range.len().min(f.len())] == v.range[..]) {
             progress.store(100, Ordering::Relaxed);
             let mut v = (*v).clone();
@@ -811,27 +996,7 @@ pub async fn load_roi(
     }
 
     let nvox = sx * sy * sz * nc;
-    // Axes we do not display (t, and anything unrecognised) are pinned to one index.
-    let pin: Vec<Option<usize>> = (0..rank)
-        .map(|i| match img.axes[i].as_str() {
-            "x" | "y" | "z" | "c" => None,
-            "t" => Some(roi.t.min(a.shape[i].saturating_sub(1))),
-            _ => Some(0),
-        })
-        .collect();
-    // Voxel range this ROI needs, per array axis.
-    let want: Vec<(usize, usize)> = (0..rank)
-        .map(|i| match img.axes[i].as_str() {
-            "x" => (roi.origin[0], roi.origin[0] + sx),
-            "y" => (roi.origin[1], roi.origin[1] + sy),
-            "z" => (roi.origin[2], roi.origin[2] + sz),
-            "c" => (0, nc),
-            _ => {
-                let p = pin[i].unwrap_or(0);
-                (p, p + 1)
-            }
-        })
-        .collect();
+    let want = want_of(img, a, &roi, nc);
     // Where each array axis lands in the packed volume: the destination index is
     // `sum over axes of (global - off) * ds`, which is `layer = z * nc + c` written
     // out. Resolving the axis names once here is what keeps them out of the inner
@@ -883,14 +1048,7 @@ pub async fn load_roi(
         None => Acc::F32(vec![a.fill; nvox]),
     };
 
-    let mut chunk_ids: Vec<Vec<usize>> = vec![vec![]];
-    for (i, &(lo, hi)) in want.iter().enumerate() {
-        let range: Vec<usize> = (lo / a.chunks[i]..hi.div_ceil(a.chunks[i])).collect();
-        chunk_ids = chunk_ids
-            .iter()
-            .flat_map(|p| range.iter().map(move |r| [p.clone(), vec![*r]].concat()))
-            .collect();
-    }
+    let chunk_ids = chunk_ids(a, &want);
 
     // the cache is shared between open images, so keys carry the store they came from
     let ck = store.name();
@@ -1127,7 +1285,7 @@ mod tests {
         let cold = pollster::block_on(load_roi(&store, &img, roi, None, &cache, &p)).unwrap();
         // the volume cache would answer the warm run outright; this is timing the
         // decode path, so keep only the compressed chunks
-        cache.lock().unwrap().vols.clear();
+        cache.lock().unwrap().clear_vols();
         println!("cold  (f32 path) {}", cold.timing);
         let warm =
             pollster::block_on(load_roi(&store, &img, roi, Some(&cold.range), &cache, &p)).unwrap();
@@ -1148,9 +1306,7 @@ mod tests {
         // shard spans z (or t), this is the load that used to pull whole volumes
         // over the wire for one displayed plane.
         {
-            let mut c = cache.lock().unwrap();
-            c.map.clear();
-            c.vols.clear();
+            cache.lock().unwrap().clear_all();
         }
         let plane = Roi {
             level: lvl,
@@ -1369,5 +1525,26 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Eviction must drop the *least recently used* chunk, not everything: a
+    /// prefetched neighbour arriving must not take the chunks on screen with it.
+    #[test]
+    fn eviction_keeps_what_was_used_last() {
+        let mut c = Cache::default();
+        let mb = Arc::new(vec![0u8; 8 << 20]);
+        let n = budgets().0 / mb.len(); // exactly on budget: nothing evicted yet
+        for i in 0..n {
+            c.insert(format!("k{i}"), mb.clone());
+        }
+        assert_eq!(c.map.len(), n);
+        c.get("k0").unwrap(); // k0 is now the newest, k1 the oldest
+        for i in n..n + 2 {
+            c.insert(format!("k{i}"), mb.clone());
+        }
+        assert!(c.bytes <= budgets().0 && c.bytes == c.map.len() * mb.len());
+        assert!(c.get("k0").is_some(), "the touched entry was evicted");
+        assert!(c.get("k1").is_none(), "the oldest entry survived");
+        assert!(c.get(&format!("k{}", n + 1)).is_some());
     }
 }

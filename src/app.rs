@@ -3,7 +3,7 @@ use crate::render::{Draw, Resources, Uni, TILES, VIEWS};
 use crate::store::{spawn, Store};
 use eframe::egui_wgpu;
 use egui::{Color32, RichText, Vec2};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -102,6 +102,10 @@ struct Doc {
     due: f64,
     /// When a scrubbed timepoint may load. `INFINITY` when nothing is waiting.
     base_due: f64,
+    /// The ROI whose neighbours are already being warmed, and the flag that calls a
+    /// warm-up off the moment a real load needs the network.
+    prefetched: Option<Roi>,
+    stop_prefetch: Arc<AtomicBool>,
     norm: Option<Vec<(f32, f32)>>,
 
     status: String,
@@ -156,6 +160,8 @@ impl Doc {
             detail_gen: 0,
             busy_base: true,
             busy_detail: false,
+            prefetched: None,
+            stop_prefetch: Arc::new(AtomicBool::new(false)),
             pending: None,
             last_want: None,
             due: 0.0,
@@ -202,6 +208,7 @@ impl Doc {
         self.base = None;
         self.detail = None;
         self.norm = None;
+        self.prefetched = None;
         self.busy_base = true;
         let (store, tx, ctx, id) = (self.store.clone(), self.tx.clone(), ctx.clone(), self.id);
         spawn(async move {
@@ -220,6 +227,7 @@ impl Doc {
 
     fn request(&mut self, roi: Roi, detail: bool, ctx: &egui::Context) {
         let Some(img) = self.img.clone() else { return };
+        self.stop_prefetch.store(true, Ordering::Relaxed);
         if detail {
             self.busy_detail = true;
             self.pending = Some(roi);
@@ -454,9 +462,14 @@ impl Doc {
         if self.base.as_ref().is_some_and(|b| b.roi == want) {
             self.detail = None;
             self.last_want = Some(want);
+            self.prefetch(want);
             return;
         }
-        if self.detail.as_ref().map(|v| v.roi) == Some(want) || self.pending == Some(want) {
+        if self.pending == Some(want) {
+            return;
+        }
+        if self.detail.as_ref().map(|v| v.roi) == Some(want) {
+            self.prefetch(want);
             return;
         }
         let now = ctx.input(|i| i.time);
@@ -470,6 +483,61 @@ impl Doc {
             return;
         }
         self.request(want, true, ctx);
+    }
+
+    /// Warms the chunk cache with what the next interaction is most likely to ask
+    /// for: the region one chunk over in each direction, and the neighbouring
+    /// timepoints. Only the new edge is actually fetched — the rest of each
+    /// neighbour is the region already on screen, and hits the cache.
+    ///
+    /// Bytes only (`ngff::prefetch`), and it gives way to any real load.
+    fn prefetch(&mut self, roi: Roi) {
+        if self.busy_base || self.busy_detail || self.prefetched == Some(roi) {
+            return;
+        }
+        let Some(img) = self.img.clone() else { return };
+        self.prefetched = Some(roi);
+        let dims = img.dims(roi.level);
+        let g = img.levels[roi.level].array.grain();
+        let step = ["x", "y", "z"].map(|n| img.axis(n).map_or(1, |i| g[i].max(1)));
+        let mut next = vec![];
+        for a in 0..3 {
+            for dir in [1i64, -1] {
+                let far = dims[a].saturating_sub(roi.size[a]) as i64;
+                let o = (roi.origin[a] as i64 + dir * step[a] as i64).clamp(0, far) as usize;
+                if o != roi.origin[a] {
+                    next.push(Roi {
+                        origin: [
+                            if a == 0 { o } else { roi.origin[0] },
+                            if a == 1 { o } else { roi.origin[1] },
+                            if a == 2 { o } else { roi.origin[2] },
+                        ],
+                        ..roi
+                    });
+                }
+            }
+        }
+        // forward first: that is the direction playback and a scrub both take
+        for dir in [1i64, -1] {
+            let t = roi.t as i64 + dir;
+            if t >= 0 && (t as usize) < img.len_of(roi.level, "t") {
+                next.push(Roi {
+                    t: t as usize,
+                    ..roi
+                });
+            }
+        }
+        let (store, cache) = (self.store.clone(), self.cache.clone());
+        let stop = self.stop_prefetch.clone();
+        stop.store(false, Ordering::Relaxed);
+        spawn(async move {
+            for r in next {
+                if stop.load(Ordering::Relaxed) {
+                    break;
+                }
+                ngff::prefetch(&store, &img, r, &cache, &stop).await;
+            }
+        });
     }
 
     // ---- drawing ---------------------------------------------------------
@@ -856,6 +924,8 @@ impl Doc {
             "in view x {:.3}–{:.3} · y {:.3}–{:.3} · z {:.3}–{:.3}",
             v[0][0], v[0][1], v[1][0], v[1][1], v[2][0], v[2][1]
         ));
+        // shared between every open image, so it reads the same in each panel
+        out.push(self.cache.lock().unwrap().dev_line());
         out
     }
 

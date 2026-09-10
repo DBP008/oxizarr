@@ -77,7 +77,8 @@ eframe defaults to WebGL2 baseline limits, which cap 3D textures at **256** voxe
 The **Dev** panel (top bar, next to Setup; off by default) is the window onto all of
 this: `Doc::busy` gives it the progress bar for whichever load is in flight, and
 `Doc::dev_lines` the last load's timing, the ROI on the GPU against the one
-`desired()` wants, the level's shape with its chunk and shard, and `visible_box`.
+`desired()` wants, the level's shape with its chunk and shard, `visible_box`, and the cache's fill against
+its budget with the `deviceMemory` that sized it (`Cache::dev_line`).
 A wrong ROI is obvious there and nowhere else. The sidebar keeps only the status line.
 
 Opening an image reads one metadata document per pyramid level; they go out together
@@ -97,6 +98,14 @@ plane. Scrubbing z inside a chunk costs nothing; crossing one costs a chunk.
 Opening `idr0066` this way paints the plane in well under 3 s where it used to show
 nothing at 3 s. The cost is that `Doc::norm` — the locked quantisation range — is now
 discovered from the first slab rather than the whole coarse volume.
+
+Once the view settles, `Doc::prefetch` warms the chunk cache for where it is likely to
+go next: one `grain()` step along each of x, y and z, and t±1 (forward first — that is
+playback's direction). `ngff::prefetch` fetches compressed **bytes only** and never
+decodes, because decompression is ~85% of a load and runs on the paint thread in the
+browser; what it removes is the round trip. Neighbours overlap the current ROI, so only
+their new edge costs anything, and an `AtomicBool` calls the whole thing off the moment
+a real load starts (`Doc::request` sets it).
 
 `Doc::stream()` debounces 0.25 s after the target stops changing, so a drag does not
 chase itself. It owns *every* base reload too (`Doc::base_due`, 0.2 s): a new z slab, a
@@ -145,11 +154,20 @@ Measured: a 512×512 tile of a level-0 plane on `idr0066` is 223 ms against a 44
 shard object; `ngff::timepoint_picks_its_own_plane` (three plane loads on `idr0051`)
 went 5.28 s → 0.80 s. `loader_stopwatch` prints a `plane` line for this case.
 
-**Cache** has two halves, both dropped wholesale when over budget (`ponytail:` marked;
-an LRU only pays if it thrashes). Compressed bytes, keyed `"{store}#{path}"` — the
+**Cache** has two halves, both LRU: every hit bumps a tick, and going over budget
+evicts oldest-first down to 75% of it (evicting only to the line evicts again on the
+next insert). Prefetching is what made this necessary — dropping everything would have
+let a speculative neighbour take the chunks on screen with it. Compressed bytes, keyed `"{store}#{path}"` — the
 store prefix matters, several images share one cache and chunk paths collide — plus
-`#i` for a shard's index and `#{n}` for its nth inner chunk; 96 MB.
-And finished volumes, keyed `"{store}#{level path}#{roi:?}"`; 64 MB. The chunk half
+`#i` for a shard's index and `#{n}` for its nth inner chunk.
+And finished volumes, keyed `"{store}#{level path}#{roi:?}"`. Both budgets come from
+`budgets()`, scaled by `navigator.deviceMemory`: 256 MB + 192 MB at the 4 GB baseline
+(what Firefox and Safari, which do not report it, get), half that on a 2 GB device,
+double on 8 GB or more, and the top of the range natively. The factor is clamped
+because the browser's real ceiling is not the machine — wasm32 caps a tab at a 4 GB
+address space however much RAM there is, `memory.grow` never returns any, and one open
+image already wants ~250 MB resident with a ~200 MB `Acc::F32` spike on its first load.
+The chunk half
 saves only the network, and decompression is ~85% of a load — so scrubbing `t` back to
 a visited timepoint, or panning back, still paid the full zstd bill. The volume half
 answers those outright, for one memcpy. A hit is only used when `fixed` matches the
@@ -358,7 +376,7 @@ failures. Build to a private `--dist` directory instead of fighting it.
 
 Marked with `ponytail:` in the source where they sit:
 
-* Cache eviction is all-or-nothing.
+* Cache eviction sorts every key on overflow instead of keeping an intrusive list.
 * **Decompression is single-threaded and is ~85% of a load.** `ruzstd` runs at about
   145 MB/s; libzstd would do 5–10× that but needs a C toolchain, which is the whole
   reason for [Why no zarrs](#why-not-zarrs). The work is embarrassingly parallel per
