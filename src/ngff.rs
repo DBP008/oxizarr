@@ -2,6 +2,7 @@
 //! multiscales + omero metadata, and loading a region of interest into a 3D volume.
 use crate::store::Store;
 use crate::zarr::Array;
+use ome_zarr_metadata as meta;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -81,6 +82,8 @@ pub struct Source {
 #[derive(Clone)]
 pub struct Image {
     pub name: String,
+    /// The metadata did not validate against the spec and was read loosely.
+    pub legacy: bool,
     /// True for a segmentation mask: values are ids, not intensities.
     pub is_label: bool,
     /// Label images attached to this one, as store paths.
@@ -176,14 +179,6 @@ const FALLBACK: [[f32; 3]; 6] = [
     [0.3, 0.5, 1.0],
 ];
 
-fn hex(s: &str) -> Option<[f32; 3]> {
-    let s = s.trim_start_matches('#');
-    (s.len() >= 6).then(|| {
-        let v = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or(255) as f32 / 255.0;
-        [v(0), v(2), v(4)]
-    })
-}
-
 fn join(prefix: &str, rest: &str) -> String {
     match (prefix.is_empty(), rest.is_empty()) {
         (true, _) => rest.to_string(),
@@ -196,52 +191,225 @@ async fn get_json(store: &Store, key: &str) -> Option<Value> {
     serde_json::from_slice(&store.get(key).await?).ok()
 }
 
-/// User attributes of a zarr group, whichever spec version wrote them.
-async fn group_attrs(store: &Store, path: &str) -> Option<Value> {
-    if let Some(j) = get_json(store, &join(path, "zarr.json")).await {
-        let a = j.get("attributes").cloned().unwrap_or(Value::Null);
-        return Some(a.get("ome").cloned().unwrap_or(a));
+/// One resolution level, as the multiscales metadata describes it.
+struct Dataset {
+    path: String,
+    scale: Vec<f32>,
+}
+
+/// The OME metadata of a group, flattened across spec versions. `ome_zarr_metadata`
+/// does the reading; this is just the subset the viewer acts on.
+#[derive(Default)]
+struct Ome {
+    name: String,
+    /// (lowercased axis name, unit) pairs. Empty for pre-0.4 datasets, which have none.
+    axes: Vec<(String, String)>,
+    datasets: Vec<Dataset>,
+    has_image: bool,
+    /// Raw `omero.channels`. This one is transitional metadata that writers treat
+    /// loosely, so it is read loosely — and kept out of the strict parse below,
+    /// where one malformed colour would otherwise cost us the axes as well.
+    channels: Vec<Value>,
+    /// Paths of the label images under this group's `labels`.
+    labels: Vec<String>,
+    is_label: bool,
+    /// Sub-paths to follow for a plate, a well, or a bioformats2raw container.
+    wells: Vec<String>,
+    images: Vec<String>,
+    series: Option<Vec<String>>,
+    bf2raw: bool,
+    /// True when the crate refused the metadata and the minimal reader stepped in.
+    legacy: bool,
+}
+
+fn axes_of(list: &[meta::v0_4::Axis]) -> Vec<(String, String)> {
+    list.iter()
+        .map(|a| {
+            // AxisUnit has no Display; its serialised form is the spec's own string
+            let unit = a
+                .unit
+                .as_ref()
+                .and_then(|u| serde_json::to_value(u).ok())
+                .and_then(|v| v.as_str().map(String::from))
+                .unwrap_or_default();
+            (a.name.to_lowercase(), unit)
+        })
+        .collect()
+}
+
+fn datasets_of(list: &[meta::v0_4::MultiscaleImageDataset]) -> Vec<Dataset> {
+    use meta::v0_4::{CoordinateTransform as Ct, CoordinateTransformScale as Scale};
+    list.iter()
+        .map(|d| Dataset {
+            path: d.path.clone(),
+            scale: d
+                .coordinate_transformations
+                .iter()
+                .find_map(|t| match t {
+                    Ct::Scale(Scale::List { scale }) => Some(scale.clone()),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+        })
+        .collect()
+}
+
+/// Pre-0.4 datasets have no `axes` and carry a version the crate rejects. Read the
+/// two things they still have — the resolution levels and their scales — and let the
+/// caller fall back to the canonical axis order.
+fn legacy(attrs: &Value) -> Ome {
+    let ms = &attrs["multiscales"][0];
+    let datasets: Vec<Dataset> = ms["datasets"]
+        .as_array()
+        .map(|v| &v[..])
+        .unwrap_or(&[])
+        .iter()
+        .map(|d| Dataset {
+            path: d["path"].as_str().unwrap_or("0").into(),
+            scale: d["coordinateTransformations"]
+                .as_array()
+                .and_then(|ts| ts.iter().find(|t| t["type"] == "scale"))
+                .and_then(|t| t["scale"].as_array())
+                .map(|v| v.iter().map(|x| x.as_f64().unwrap_or(1.0) as f32).collect())
+                .unwrap_or_default(),
+        })
+        .collect();
+    Ome {
+        has_image: !datasets.is_empty(),
+        datasets,
+        is_label: attrs.get("image-label").is_some(),
+        labels: attrs["labels"]
+            .as_array()
+            .map(|v| {
+                v.iter()
+                    .filter_map(|n| n.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default(),
+        legacy: true,
+        ..Default::default()
     }
-    get_json(store, &join(path, ".zattrs")).await
+}
+
+fn hex(s: &str) -> Option<[f32; 3]> {
+    let s = s.trim_start_matches('#');
+    (s.len() >= 6).then(|| {
+        let v = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or(255) as f32 / 255.0;
+        [v(0), v(2), v(4)]
+    })
+}
+
+fn parse_ome(attrs: &Value) -> Ome {
+    let mut spec = attrs.clone();
+    // v0.5 nests the fields under "ome"; v0.4 and earlier leave them at the top
+    let inner = match spec.get_mut("ome") {
+        Some(o) => o,
+        None => &mut spec,
+    };
+    let channels = inner
+        .as_object_mut()
+        .and_then(|m| m.remove("omero"))
+        .map(|o| o["channels"].as_array().cloned().unwrap_or_default())
+        .unwrap_or_default();
+
+    let Ok(any) = serde_json::from_value::<meta::AnyOmeFields>(spec) else {
+        return Ome {
+            channels,
+            ..legacy(attrs)
+        };
+    };
+    let mut o = Ome {
+        channels,
+        ..Default::default()
+    };
+    // the two versions carry the same fields; only their types differ
+    macro_rules! fill {
+        ($a:expr) => {{
+            let a = $a;
+            if let Some(ms) = a.multiscales.as_ref().and_then(|m| m.first()) {
+                o.name = ms.name.clone().unwrap_or_default();
+                o.axes = axes_of(&ms.axes);
+                o.datasets = datasets_of(&ms.datasets);
+                o.has_image = true;
+            }
+            o.labels = a.labels.clone().unwrap_or_default();
+            o.is_label = a.image_label.is_some();
+            let path_of = |p: &std::path::Path| p.to_string_lossy().into_owned();
+            o.wells = a.plate.as_ref().map_or(vec![], |p| {
+                p.wells.iter().map(|w| path_of(&w.path)).collect()
+            });
+            o.images = a.well.as_ref().map_or(vec![], |w| {
+                w.images.iter().map(|i| path_of(&i.path)).collect()
+            });
+            if let Some(b) = a.bioformats2raw.as_ref() {
+                o.bf2raw = true;
+                o.series = b.series.clone();
+            }
+        }};
+    }
+    match any {
+        meta::AnyOmeFields::V0_4(a) => fill!(&a),
+        meta::AnyOmeFields::V0_5(a) => fill!(&a),
+    }
+    o
+}
+
+/// OME metadata of a zarr group, whichever spec version wrote it.
+async fn group_ome(store: &Store, path: &str) -> Option<Ome> {
+    let attrs = match get_json(store, &join(path, "zarr.json")).await {
+        // v3 keeps user attributes under `attributes`; v0.5 nests them again under `ome`
+        Some(j) => j.get("attributes").cloned().unwrap_or(Value::Null),
+        None => get_json(store, &join(path, ".zattrs")).await?,
+    };
+    Some(parse_ome(&attrs))
 }
 
 /// Lists the images a store offers: plate wells, bioformats2raw series, or just one.
 pub async fn discover(store: &Store) -> Result<Vec<Source>, String> {
-    let attrs = group_attrs(store, "")
+    let ome = group_ome(store, "")
         .await
         .ok_or("no zarr.json or .zattrs at this location")?;
     let one = vec![Source {
         label: "image".into(),
         path: String::new(),
     }];
-    if attrs.get("multiscales").is_some() {
+    if ome.has_image {
         return Ok(one);
     }
-    if let Some(wells) = attrs["plate"]["wells"].as_array() {
-        let v: Vec<Source> = wells
+    if !ome.wells.is_empty() {
+        return Ok(ome
+            .wells
             .iter()
-            .filter_map(|w| w["path"].as_str())
             .map(|p| Source {
-                label: p.into(),
-                path: p.into(),
+                label: p.clone(),
+                path: p.clone(),
             })
-            .collect();
-        if !v.is_empty() {
-            return Ok(v);
-        }
+            .collect());
     }
-    if attrs.get("bioformats2raw.layout").is_some() {
+    if ome.bf2raw {
         let mut v = Vec::new();
-        // no index file in this layout: probe series until one is missing
-        for i in 0..64 {
-            let p = i.to_string();
-            if group_attrs(store, &p).await.is_none() {
-                break;
+        match &ome.series {
+            Some(list) => {
+                for (i, p) in list.iter().enumerate() {
+                    v.push(Source {
+                        label: format!("series {i}"),
+                        path: p.clone(),
+                    });
+                }
             }
-            v.push(Source {
-                label: format!("series {i}"),
-                path: p,
-            });
+            // the series list is optional: probe until one is missing
+            None => {
+                for i in 0..64 {
+                    let p = i.to_string();
+                    if group_ome(store, &p).await.is_none() {
+                        break;
+                    }
+                    v.push(Source {
+                        label: format!("series {i}"),
+                        path: p,
+                    });
+                }
+            }
         }
         if !v.is_empty() {
             return Ok(v);
@@ -251,19 +419,25 @@ pub async fn discover(store: &Store) -> Result<Vec<Source>, String> {
 }
 
 /// Walks down `well` / `plate` / `bioformats2raw` groups until an image is found.
-async fn resolve(store: &Store, mut path: String) -> Result<(String, Value), String> {
+async fn resolve(store: &Store, mut path: String) -> Result<(String, Ome), String> {
     for _ in 0..4 {
-        let attrs = group_attrs(store, &path)
+        let ome = group_ome(store, &path)
             .await
             .ok_or_else(|| format!("no group metadata at `{path}`"))?;
-        if attrs.get("multiscales").is_some() {
-            return Ok((path, attrs));
+        if ome.has_image {
+            return Ok((path, ome));
         }
-        let next = attrs["well"]["images"][0]["path"]
-            .as_str()
-            .or_else(|| attrs["plate"]["wells"][0]["path"].as_str())
-            .map(String::from)
-            .or_else(|| attrs.get("bioformats2raw.layout").map(|_| "0".to_string()))
+        let next = ome
+            .images
+            .first()
+            .or(ome.wells.first())
+            .cloned()
+            .or_else(|| {
+                ome.bf2raw
+                    .then(|| ome.series.as_ref().and_then(|s| s.first().cloned()))
+                    .flatten()
+                    .or_else(|| ome.bf2raw.then(|| "0".to_string()))
+            })
             .ok_or_else(|| format!("`{path}` is not an OME-NGFF image"))?;
         path = join(&path, &next);
     }
@@ -271,54 +445,34 @@ async fn resolve(store: &Store, mut path: String) -> Result<(String, Value), Str
 }
 
 pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
-    let (prefix, attrs) = resolve(store, path.to_string()).await?;
-    let ms = &attrs["multiscales"][0];
-    let is_label = attrs.get("image-label").is_some();
+    let (prefix, ome) = resolve(store, path.to_string()).await?;
+
     // an image may carry segmentation masks in a `labels` subgroup
     let mut labels = Vec::new();
-    if !is_label {
-        if let Some(l) = group_attrs(store, &join(&prefix, "labels")).await {
-            for n in l["labels"].as_array().map(|v| &v[..]).unwrap_or(&[]) {
-                if let Some(n) = n.as_str() {
-                    labels.push(join(&prefix, &format!("labels/{n}")));
-                }
-            }
+    if !ome.is_label {
+        if let Some(l) = group_ome(store, &join(&prefix, "labels")).await {
+            labels = l
+                .labels
+                .iter()
+                .map(|n| join(&prefix, &format!("labels/{n}")))
+                .collect();
         }
     }
-
-    let mut axes: Vec<String> = vec![];
-    let mut units: Vec<String> = vec![];
-    if let Some(list) = ms["axes"].as_array() {
-        for a in list {
-            axes.push(a["name"].as_str().unwrap_or("?").to_lowercase());
-            units.push(a["unit"].as_str().unwrap_or("").into());
-        }
-    }
-    let name = ms["name"].as_str().unwrap_or("").to_string();
 
     let mut levels = Vec::new();
-    for d in ms["datasets"]
-        .as_array()
-        .ok_or("multiscales without datasets")?
-    {
-        let p = d["path"].as_str().unwrap_or("0").to_string();
-        let full = join(&prefix, &p);
+    for d in &ome.datasets {
+        let full = join(&prefix, &d.path);
         let j = match get_json(store, &join(&full, "zarr.json")).await {
             Some(j) => j,
             None => get_json(store, &join(&full, ".zarray"))
                 .await
-                .ok_or(format!("array metadata missing for level `{p}`"))?,
+                .ok_or(format!("array metadata missing for level `{}`", d.path))?,
         };
         let array = Array::parse(&j)?;
-        let mut scale: Vec<f32> = d["coordinateTransformations"]
-            .as_array()
-            .and_then(|ts| ts.iter().find(|t| t["type"] == "scale"))
-            .and_then(|t| t["scale"].as_array().cloned())
-            .map(|v| v.iter().map(|x| x.as_f64().unwrap_or(1.0) as f32).collect())
-            .unwrap_or_default();
+        let mut scale = d.scale.clone();
         scale.resize(array.shape.len(), 1.0);
         levels.push(Level {
-            path: p,
+            path: d.path.clone(),
             array,
             scale,
         });
@@ -328,6 +482,7 @@ pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
     }
 
     let rank = levels[0].array.shape.len();
+    let (mut axes, mut units): (Vec<String>, Vec<String>) = ome.axes.iter().cloned().unzip();
     if axes.len() != rank {
         // pre-0.4 datasets have no axes list: fall back to the canonical tczyx tail
         let def = ["t", "c", "z", "y", "x"];
@@ -344,13 +499,9 @@ pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
         .iter()
         .position(|a| a == "c")
         .map_or(1, |i| levels[0].array.shape[i]);
-    let omero = attrs["omero"]["channels"]
-        .as_array()
-        .cloned()
-        .unwrap_or_default();
     let channels = (0..nc.min(MAX_CHANNELS))
         .map(|i| {
-            let o = omero.get(i);
+            let o = ome.channels.get(i);
             let w = |k: &str, d: f32| {
                 o.and_then(|o| o["window"][k].as_f64())
                     .map(|v| v as f32)
@@ -370,7 +521,11 @@ pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
                     } else {
                         FALLBACK[i % FALLBACK.len()]
                     }),
-                cmap: if is_label { Cmap::Labels } else { Cmap::Solid },
+                cmap: if ome.is_label {
+                    Cmap::Labels
+                } else {
+                    Cmap::Solid
+                },
                 dmin,
                 dmax,
                 lo: w("start", dmin),
@@ -381,8 +536,9 @@ pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
         .collect();
 
     Ok(Image {
-        name,
-        is_label,
+        name: ome.name,
+        legacy: ome.legacy,
+        is_label: ome.is_label,
         labels,
         prefix,
         axes,
@@ -556,6 +712,75 @@ pub async fn load_roi(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// v0.5 metadata goes through `ome_zarr_metadata`: axes, units and scales typed.
+    #[test]
+    fn parses_v0_5() {
+        let attrs = serde_json::json!({"ome": {
+            "version": "0.5",
+            "multiscales": [{
+                "name": "img",
+                "axes": [{"name": "C", "type": "channel"},
+                         {"name": "y", "type": "space", "unit": "micrometer"},
+                         {"name": "x", "type": "space", "unit": "micrometer"}],
+                "datasets": [{"path": "0", "coordinateTransformations":
+                                 [{"type": "scale", "scale": [1.0, 0.5, 0.5]}]},
+                             {"path": "1", "coordinateTransformations":
+                                 [{"type": "scale", "scale": [1.0, 1.0, 1.0]}]}]
+            }],
+            "omero": {"channels": [{"label": "Dapi", "color": "0000FF", "active": false,
+                                    "window": {"min": 0, "max": 100, "start": 5, "end": 90}}]}
+        }});
+        let o = parse_ome(&attrs);
+        assert!(!o.legacy && o.has_image);
+        assert_eq!(o.name, "img");
+        assert_eq!(
+            o.axes,
+            [
+                ("c".into(), String::new()),
+                ("y".into(), "micrometer".into()),
+                ("x".into(), "micrometer".into())
+            ]
+        );
+        assert_eq!(o.datasets.len(), 2);
+        assert_eq!(o.datasets[0].scale, [1.0, 0.5, 0.5]);
+        assert_eq!(o.channels[0]["label"], "Dapi");
+    }
+
+    /// Pre-0.4 files have no axes and a version the crate rejects; the minimal reader
+    /// still has to find the levels, their scales, and the omero channels.
+    #[test]
+    fn parses_pre_0_4() {
+        let attrs = serde_json::json!({
+            "multiscales": [{"version": "0.1", "datasets": [
+                {"path": "0", "coordinateTransformations": [{"type": "scale", "scale": [1.0, 2.0]}]},
+                {"path": "1"}]}],
+            "omero": {"channels": [{"label": "GFP", "color": "00FF00",
+                                    "window": {"min": 0, "max": 10, "start": 1, "end": 9}}]}
+        });
+        let o = parse_ome(&attrs);
+        assert!(o.legacy && o.has_image && !o.is_label);
+        assert_eq!(o.datasets.len(), 2);
+        assert_eq!(o.datasets[0].scale, [1.0, 2.0]);
+        assert!(o.axes.is_empty()); // caller falls back to the canonical tczyx tail
+        assert_eq!(o.channels[0]["label"], "GFP");
+    }
+
+    /// A malformed `omero` must not cost us the spec metadata around it.
+    #[test]
+    fn bad_omero_does_not_poison_the_parse() {
+        let attrs = serde_json::json!({"ome": {
+            "version": "0.5",
+            "multiscales": [{"axes": [{"name": "x", "type": "space"}],
+                             "datasets": [{"path": "0", "coordinateTransformations":
+                                 [{"type": "scale", "scale": [1.0]}]}]}],
+            "omero": {"channels": [{"color": "#00FF00", "window": {"start": 1, "end": 9}}]}
+        }});
+        let o = parse_ome(&attrs);
+        assert!(!o.legacy && o.has_image, "spec metadata survived");
+        assert_eq!(o.axes, [("x".into(), String::new())]);
+        assert_eq!(o.channels.len(), 1);
+    }
 
     const SAMPLE: &str = "/home/davide.panzeri/Documents/ome-ngff-holoviews/QEHF1_CC307-1_H9c2_Hoechst_DHAP_A43-5_1-3um_358x163.imzml_deconvolved.ome.zarr";
 

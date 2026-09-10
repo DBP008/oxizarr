@@ -29,7 +29,10 @@ either way. It also builds as a normal desktop app.
 * Plain images, **HCS plates** (well picker) and **bioformats2raw** series containers
 * Zarr v2 (`.zarray`/`.zattrs`) and v3 (`zarr.json`), including the **sharding** codec;
   blosc (zstd/lz4/zlib, byte- and bit-shuffle), gzip, zstd, zlib, raw
-* OME-NGFF `multiscales` (with resolution levels and physical voxel size) and `omero` channel metadata
+* OME-NGFF metadata via [`ome_zarr_metadata`](https://crates.io/crates/ome_zarr_metadata):
+  `multiscales`, axes and coordinate transforms, `labels`, plates and wells,
+  `bioformats2raw` series. Pre-0.4 files, which predate the typed schema, fall back to a
+  minimal reader; `omero` is read loosely on purpose, since writers treat it loosely.
 * Reports the graphics backend and browser capabilities in the sidebar
 
 ## Layout of the app
@@ -65,7 +68,7 @@ http://localhost:8080/#https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/60
 | --- | --- |
 | `src/codec.rs` | blosc / zstd / gzip / zlib decoders and the blosc (bit)shuffle filters |
 | `src/zarr.rs` | Zarr v2 + v3 array metadata, chunk keys, chunk → `f32` |
-| `src/ngff.rs` | `multiscales` / `omero` / `labels` parsing and the ROI loader |
+| `src/ngff.rs` | OME metadata (via `ome_zarr_metadata`) and the ROI loader |
 | `src/store.rs` | HTTP, File System Access API, and native-filesystem byte sources |
 | `src/render.rs` + `src/shader.wgsl` | one wgpu pipeline: slice view and ray-march |
 | `src/app.rs` | egui UI and viewer state |

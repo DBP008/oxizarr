@@ -10,6 +10,7 @@ wgpu = { version = "27", features = ["webgl"] }
 bytemuck = { version = "1", features = ["derive"] }
 glam = "0.30"
 serde_json = "1"
+ome_zarr_metadata = "0.3"
 png = { version = "0.18", default-features = false }
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
 log = "0.4"

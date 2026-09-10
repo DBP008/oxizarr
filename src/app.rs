@@ -243,7 +243,12 @@ impl Doc {
     fn on_image(&mut self, img: Image, ctx: &egui::Context) {
         let v = img.voxel(0);
         self.status = format!(
-            "{} level(s) · axes {} · voxel {:.3}×{:.3}×{:.3} {}",
+            "{}{} level(s) · axes {} · voxel {:.3}×{:.3}×{:.3} {}",
+            if img.legacy {
+                "pre-0.4 metadata · "
+            } else {
+                ""
+            },
             img.levels.len(),
             img.axes.join(""),
             v[2],
