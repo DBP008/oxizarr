@@ -142,6 +142,7 @@ pub struct Roi {
 
 /// Loaded voxels for one ROI. Channels are interleaved along the texture's z axis
 /// (`layer = z * nc + c`) so the whole thing is a single 3D texture.
+#[derive(Clone)]
 pub struct Volume {
     pub roi: Roi,
     /// Size of the level this came from, so the ROI can be placed in the full image.
@@ -153,11 +154,19 @@ pub struct Volume {
     pub timing: String,
 }
 
-/// Compressed chunks kept around so panning and scrubbing don't refetch.
+/// Compressed chunks kept around so panning and scrubbing don't refetch, plus the
+/// finished volumes so a ROI that comes back does not decompress again.
+///
+/// Decompression is ~85% of a load, so the chunk cache alone saves only the network:
+/// scrubbing `t` back to a visited timepoint, or panning back to where you were, still
+/// paid the full zstd bill. `vols` holds the packed u8 result instead, which costs one
+/// memcpy to hand out.
 #[derive(Default)]
 pub struct Cache {
     map: HashMap<String, Arc<Vec<u8>>>,
     bytes: usize,
+    vols: HashMap<String, Arc<Volume>>,
+    vol_bytes: usize,
 }
 
 impl Cache {
@@ -169,6 +178,15 @@ impl Cache {
         }
         self.bytes += v.len();
         self.map.insert(key, v);
+    }
+
+    fn put_vol(&mut self, key: String, v: Arc<Volume>) {
+        if self.vol_bytes > 64 << 20 {
+            self.vols.clear();
+            self.vol_bytes = 0;
+        }
+        self.vol_bytes += v.data.len();
+        self.vols.insert(key, v);
     }
 }
 
@@ -635,6 +653,128 @@ impl Acc {
     }
 }
 
+/// A contiguous read: `(start, end, the inner chunks it covers)`.
+type Span = (u64, u64, Vec<(usize, u64, u64)>);
+
+/// One chunk's stored bytes: the whole object, or just the inner chunks a ROI needs.
+enum Raw {
+    Whole(Arc<Vec<u8>>),
+    Parts(Vec<(usize, Arc<Vec<u8>>)>),
+}
+
+/// A byte source read through the chunk cache. `span` is `(off, len)` for a range
+/// read, `None` for the whole object.
+async fn cached_get(
+    store: &Store,
+    cache: &Arc<Mutex<Cache>>,
+    ckey: String,
+    key: &str,
+    span: Option<(i64, usize)>,
+) -> Option<Arc<Vec<u8>>> {
+    if let Some(v) = cache.lock().unwrap().map.get(&ckey).cloned() {
+        return Some(v);
+    }
+    let b = Arc::new(match span {
+        None => store.get(key).await?,
+        Some((off, len)) => store.get_range(key, off, len).await?,
+    });
+    cache.lock().unwrap().insert(ckey, b.clone());
+    Some(b)
+}
+
+/// Fetches chunk `ci`, reading only the inner chunks the ROI touches when that is
+/// much less than the whole shard.
+///
+/// Shards are commonly a whole z stack (`idr0051`: one 13 MB object per timepoint,
+/// inner chunks of one 66 KB xy plane) or ten planes of a big image (`idr0066`).
+/// Browsing z or t then downloads two orders of magnitude more than it displays.
+/// The shard index is a few KB at a known offset, so one suffix range gives the byte
+/// range of every inner chunk, and the wanted ones are read directly.
+///
+/// Falls back to the whole object whenever ranges do not work out — a store that
+/// ignores `Range`, or a ROI that wants most of the shard anyway.
+async fn fetch_chunk(
+    store: &Store,
+    a: &Array,
+    cache: &Arc<Mutex<Cache>>,
+    prefix: &str,
+    key: &str,
+    ci: &[usize],
+    want: &[(usize, usize)],
+) -> Option<Raw> {
+    let whole = format!("{prefix}#{key}");
+    let full = || cached_get(store, cache, whole.clone(), key, None);
+    // a shard already in the cache beats any number of range requests
+    if let Some(v) = cache.lock().unwrap().map.get(&whole).cloned() {
+        return Some(Raw::Whole(v));
+    }
+    let Some(span) = a.index_span() else {
+        return full().await.map(Raw::Whole);
+    };
+    let Some(index) = cached_get(store, cache, format!("{whole}#i"), key, Some(span)).await else {
+        return full().await.map(Raw::Whole); // no ranges here: read it all
+    };
+    let parts = a.wanted_inner(&index, ci, want);
+    if parts.is_empty() {
+        return None; // every inner chunk this ROI touches is empty: fill value
+    }
+    // Past a quarter of the shard the whole object is one request instead of many.
+    if parts.len() * 4 >= a.inner_count() {
+        return full().await.map(Raw::Whole);
+    }
+
+    // Group what is missing into as few requests as possible: inner chunks are
+    // written in order, so one plane is a run of adjacent ranges with at most a
+    // little padding between them.
+    // ponytail: fixed 64 KB bridge. Tune it if the Dev panel shows request storms.
+    const BRIDGE: u64 = 64 << 10;
+    let mut miss: Vec<(usize, u64, u64)> = parts
+        .iter()
+        .copied()
+        .filter(|(s, ..)| {
+            !cache
+                .lock()
+                .unwrap()
+                .map
+                .contains_key(&format!("{whole}#{s}"))
+        })
+        .collect();
+    miss.sort_by_key(|p| p.1);
+    // (first byte, last byte, the inner chunks it covers)
+    let mut groups: Vec<Span> = vec![];
+    for p in miss {
+        match groups.last_mut() {
+            Some(g) if p.1 <= g.1 + BRIDGE => {
+                g.1 = g.1.max(p.1 + p.2);
+                g.2.push(p);
+            }
+            _ => groups.push((p.1, p.1 + p.2, vec![p])),
+        }
+    }
+    let w = &whole;
+    let got = futures_util::future::join_all(groups.iter().map(|(lo, hi, ps)| async move {
+        let buf = store.get_range(key, *lo as i64, (hi - lo) as usize).await?;
+        let mut c = cache.lock().unwrap();
+        for (s, off, len) in ps {
+            let at = (off - lo) as usize;
+            let b = Arc::new(buf.get(at..at + *len as usize)?.to_vec());
+            c.insert(format!("{w}#{s}"), b);
+        }
+        Some(())
+    }))
+    .await;
+    if got.iter().any(|g| g.is_none()) {
+        return full().await.map(Raw::Whole);
+    }
+    let c = cache.lock().unwrap();
+    Some(Raw::Parts(
+        parts
+            .iter()
+            .filter_map(|(s, ..)| Some((*s, c.map.get(&format!("{whole}#{s}"))?.clone())))
+            .collect(),
+    ))
+}
+
 /// Reads the chunks covering `roi` and packs them into a u8 volume.
 pub async fn load_roi(
     store: &Store,
@@ -654,6 +794,17 @@ pub async fn load_roi(
     let (sx, sy, sz) = (roi.size[0], roi.size[1], roi.size[2]);
     if sx == 0 || sy == 0 || sz == 0 {
         return Err("empty region".into());
+    }
+    // Same store, same image, same box: hand back the packed bytes. `fixed` has to
+    // agree, since it is what the voxels were quantised against.
+    let vk = format!("{}#{pre}#{roi:?}", store.name());
+    if let Some(v) = cache.lock().unwrap().vols.get(&vk).cloned() {
+        if fixed.is_none_or(|f| f[..v.range.len().min(f.len())] == v.range[..]) {
+            progress.store(100, Ordering::Relaxed);
+            let mut v = (*v).clone();
+            v.timing = format!("cached · {}", v.timing);
+            return Ok(v);
+        }
     }
 
     let nvox = sx * sy * sz * nc;
@@ -749,29 +900,26 @@ pub async fn load_roi(
         progress.store((done * 100 / total) as u32, Ordering::Relaxed);
         done += batch.len();
         let t = now_ms();
+        let (ck, want) = (&ck, &want);
         let fetched = futures_util::future::join_all(batch.iter().map(|ci| {
             let key = format!("{pre}/{}", a.key(ci));
-            let ck = format!("{ck}#{key}");
-            let hit = cache.lock().unwrap().map.get(&ck).cloned();
-            async move {
-                match hit {
-                    Some(v) => Some((ck, v, false)),
-                    None => store.get(&key).await.map(|b| (ck, Arc::new(b), true)),
-                }
-            }
+            async move { fetch_chunk(store, a, cache, ck, &key, ci, want).await }
         }))
         .await;
         t_fetch += now_ms() - t;
 
         for (ci, got) in batch.iter().zip(fetched) {
-            let Some((key, raw, fresh)) = got else {
+            let Some(raw) = got else {
                 continue; // missing chunk == fill value, which acc already holds
             };
-            if fresh {
-                cache.lock().unwrap().insert(key, raw.clone());
-            }
             let t = now_ms();
-            let vals = a.decode(ci, &raw, &want)?;
+            let vals = match &raw {
+                Raw::Whole(b) => a.decode(ci, b, want)?,
+                Raw::Parts(ps) => {
+                    let ps: Vec<(usize, &[u8])> = ps.iter().map(|(s, b)| (*s, &b[..])).collect();
+                    a.decode_parts(ci, &ps)?
+                }
+            };
             let eff = a.clipped(ci); // decode() returns only the in-bounds box
             t_decode += now_ms() - t;
             let t = now_ms();
@@ -780,7 +928,7 @@ pub async fn load_roi(
                 &vals,
                 &eff,
                 &base,
-                &want,
+                want,
                 &ds,
                 &off,
                 (sx * sy, nc),
@@ -836,14 +984,16 @@ pub async fn load_roi(
         now_ms() - t,
     );
     progress.store(100, Ordering::Relaxed);
-    Ok(Volume {
+    let v = Volume {
         roi,
         level_dims,
         nc,
         data,
         range,
         timing,
-    })
+    };
+    cache.lock().unwrap().put_vol(vk, Arc::new(v.clone()));
+    Ok(v)
 }
 
 #[cfg(test)]
@@ -945,8 +1095,9 @@ mod tests {
     }
 
     /// Not a test — a stopwatch. Hits a real IDR store, then loads the same ROI a
-    /// second time off the warm chunk cache so the printed decode/place numbers are
-    /// pure CPU. Run it on both sides of a change:
+    /// second time off the warm chunk cache (the volume cache is dropped in between)
+    /// so the printed decode/place numbers are pure CPU. Run it on both sides of a
+    /// change: `plane` is the 5D browsing case, the rest the whole-level one.
     /// `cargo test --release loader_stopwatch -- --ignored --nocapture`
     #[test]
     #[ignore = "network"]
@@ -956,10 +1107,14 @@ mod tests {
         });
         let store = Store::Http(url);
         let img = pollster::block_on(load_image(&store, "")).unwrap();
-        let d = img.dims(0);
-        println!("axes {} · level 0 {:?}", img.axes.join(""), d);
+        // the finest level that would fit a texture, so this runs on any store
+        let lvl = (0..img.levels.len())
+            .find(|&l| img.dims(l).iter().product::<usize>() <= 48 << 20)
+            .unwrap_or(0);
+        let d = img.dims(lvl);
+        println!("axes {} · level {lvl} {:?}", img.axes.join(""), d);
         let roi = Roi {
-            level: 0,
+            level: lvl,
             t: 0,
             origin: [0; 3],
             size: d,
@@ -967,6 +1122,9 @@ mod tests {
         let cache = Arc::new(Mutex::new(Cache::default()));
         let p = Arc::new(AtomicU32::new(0));
         let cold = pollster::block_on(load_roi(&store, &img, roi, None, &cache, &p)).unwrap();
+        // the volume cache would answer the warm run outright; this is timing the
+        // decode path, so keep only the compressed chunks
+        cache.lock().unwrap().vols.clear();
         println!("cold  (f32 path) {}", cold.timing);
         let warm =
             pollster::block_on(load_roi(&store, &img, roi, Some(&cold.range), &cache, &p)).unwrap();
@@ -974,7 +1132,7 @@ mod tests {
 
         // what a zoomed-in pan actually asks for: one corner of each shard
         let zoom = Roi {
-            level: 0,
+            level: lvl,
             t: 0,
             origin: [0, 0, 0],
             size: [128, 128, d[2]],
@@ -982,6 +1140,24 @@ mod tests {
         let z = pollster::block_on(load_roi(&store, &img, zoom, Some(&cold.range), &cache, &p))
             .unwrap();
         println!("zoom  (u8 path)  {}", z.timing);
+
+        // one z plane at level 0, from a cold cache: the 5D browsing case. Where a
+        // shard spans z (or t), this is the load that used to pull whole volumes
+        // over the wire for one displayed plane.
+        {
+            let mut c = cache.lock().unwrap();
+            c.map.clear();
+            c.vols.clear();
+        }
+        let plane = Roi {
+            level: lvl,
+            t: 0,
+            origin: [0, 0, d[2] / 2],
+            size: [d[0], d[1], 1],
+        };
+        let pl = pollster::block_on(load_roi(&store, &img, plane, Some(&cold.range), &cache, &p))
+            .unwrap();
+        println!("plane (cold)      {}", pl.timing);
     }
 
     /// `t` is pinned by axis *name*, never by position, and it must not leak into the
@@ -1110,6 +1286,36 @@ mod tests {
         let p = Arc::new(AtomicU32::new(0));
         let v = pollster::block_on(load_roi(&store, &img, roi, fixed, &cache, &p)).unwrap();
         (img, v)
+    }
+
+    /// The volume cache must hand back the same bytes, and must not hand back a
+    /// volume quantised against a different range.
+    #[test]
+    fn cached_volume_matches_the_load_it_replaces() {
+        let store = Store::Dir(SAMPLE.into());
+        let img = pollster::block_on(load_image(&store, "")).unwrap();
+        let cache = Arc::new(Mutex::new(Cache::default()));
+        let p = Arc::new(AtomicU32::new(0));
+        let roi = Roi {
+            level: 0,
+            t: 0,
+            origin: [0; 3],
+            size: [358, 163, 1],
+        };
+        let go = |fixed: Option<&[(f32, f32)]>| {
+            pollster::block_on(load_roi(&store, &img, roi, fixed, &cache, &p)).unwrap()
+        };
+        let a = go(None);
+        let b = go(None);
+        assert!(b.timing.starts_with("cached"), "{}", b.timing);
+        assert_eq!(a.data, b.data);
+        assert_eq!(a.range, b.range);
+
+        // a different quantisation range means different bytes: no hit
+        let other: Vec<(f32, f32)> = a.range.iter().map(|r| (r.0, r.1 * 2.0)).collect();
+        let c = go(Some(&other));
+        assert!(!c.timing.starts_with("cached"), "{}", c.timing);
+        assert_ne!(a.data, c.data);
     }
 
     #[test]

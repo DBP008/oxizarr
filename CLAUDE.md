@@ -89,9 +89,46 @@ calls `store::breathe()` after each chunk, which yields to the browser once ever
 so pan and zoom stay live while a ROI streams. Native `spawn` is a thread; it is a no-op
 there.
 
-**Cache** is compressed chunks, keyed `"{store}#{path}"` — the store prefix matters,
-several images share one cache and chunk paths collide. 96 MB budget, dropped wholesale
-when exceeded (`ponytail:` marked; an LRU only pays if it thrashes).
+### Partial shard reads
+
+A shard is one stored object, so reading a plane out of it used to mean downloading
+the whole thing. That is what made 5D browsing slow, and it is transport, not CPU:
+
+| store | shard | inner chunk | one displayed plane cost |
+| --- | --- | --- | --- |
+| `idr0051/…preview` | `[1,1,201,333,333]`, 13 MB | `[1,1,1,333,333]` | the whole 13 MB, per timepoint |
+| `idr0066/ExpA_VIP_ASLM_on` | `[10,2048,2048]`, 44 MB | `[1,256,256]` | the whole 44 MB, per 10 z |
+
+`Store::get_range` reads a byte span instead (`Range:` on HTTP, `seek` natively,
+`Blob.slice` through the File System Access API; `off < 0` is a suffix range, which is
+how the index at the end of a shard is read without knowing the object's size).
+`fetch_chunk` in `ngff.rs` then, for a sharded array:
+
+1. reads the shard index — a few KB — and caches it;
+2. asks `Array::wanted_inner` which inner chunks the ROI touches, with their offsets;
+3. groups those into as few reads as possible (inner chunks are written in order, so a
+   plane is a run of adjacent spans; gaps under 64 KB are bridged rather than split
+   into another round trip), fetches the groups, and caches each inner chunk;
+4. hands them to `Array::decode_parts`, which fills the rest with the fill value.
+
+It **falls back to the whole object** whenever ranges do not pay or do not work: the
+shard is already cached, the ROI wants more than a quarter of it, the store ignores
+`Range` (HTTP 200 instead of 206), or any span read fails. A store without range
+support behaves exactly as before, one request per shard.
+
+Measured: a 512×512 tile of a level-0 plane on `idr0066` is 223 ms against a 44 MB
+shard object; `ngff::timepoint_picks_its_own_plane` (three plane loads on `idr0051`)
+went 5.28 s → 0.80 s. `loader_stopwatch` prints a `plane` line for this case.
+
+**Cache** has two halves, both dropped wholesale when over budget (`ponytail:` marked;
+an LRU only pays if it thrashes). Compressed bytes, keyed `"{store}#{path}"` — the
+store prefix matters, several images share one cache and chunk paths collide — plus
+`#i` for a shard's index and `#{n}` for its nth inner chunk; 96 MB.
+And finished volumes, keyed `"{store}#{level path}#{roi:?}"`; 64 MB. The chunk half
+saves only the network, and decompression is ~85% of a load — so scrubbing `t` back to
+a visited timepoint, or panning back, still paid the full zstd bill. The volume half
+answers those outright, for one memcpy. A hit is only used when `fixed` matches the
+cached volume's `range`, since that is what the bytes were quantised against.
 
 **Quantisation.** Voxels become `u8` against a per-channel range. That range is locked
 from the first volume of an image (`Doc::norm`) so a timelapse does not auto-level and
@@ -240,11 +277,12 @@ bug documented above, and underflows. Revisit if that is fixed upstream.
 | --- | --- |
 | `codec::blosc_lz4_shuffle_unordered_blocks` | a real 16 KB IDR chunk with out-of-order block offsets |
 | `zarr::blosc_zstd_bitshuffle_roundtrip` | zstd + bitshuffle against zarr-python ground truth |
-| `zarr::sharding_indexed` | a hand-built shard with an empty inner chunk |
+| `zarr::sharding_indexed` | a hand-built shard with an empty inner chunk, and a partial read of one inner chunk against the whole-shard decode |
 | `zarr::chunk_larger_than_array` | clipping when the chunk shape exceeds the array |
 | `ngff::parses_v0_5` / `parses_pre_0_4` | both metadata paths |
 | `ngff::bad_omero_does_not_poison_the_parse` | a malformed colour must not cost the axes |
 | `ngff::loads_the_sample_dataset` | end-to-end load of a local dataset |
+| `ngff::cached_volume_matches_the_load_it_replaces` | a volume-cache hit equals the load it stands in for, and a different quantisation range does not hit |
 | `ngff::roi_matches_the_full_read` | a streamed tile equals the same window of a full read |
 | `ngff::timepoint_picks_its_own_plane` | *(`#[ignore]`d, network)* `t` on a real tczyx store: two timepoints differ, and a tile matches the full read at that `t` |
 | `ngff::place_lands_every_voxel_where_the_full_array_has_it` | `Acc::place`'s row copies, over a full tczyx grid with a pinned axis and chunks clipping at every edge |

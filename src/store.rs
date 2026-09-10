@@ -31,6 +31,46 @@ impl Store {
         }
     }
 
+    /// Reads part of an object; `off` counts from the end when negative.
+    ///
+    /// `None` if the range could not be served — a store that ignores `Range`, a
+    /// missing object — and the caller falls back to reading the whole thing.
+    pub async fn get_range(&self, key: &str, off: i64, len: usize) -> Option<Vec<u8>> {
+        match self {
+            Store::Http(base) => {
+                let url = format!("{}/{}", base.trim_end_matches('/'), key);
+                let mut req = ehttp::Request::get(&url);
+                req.headers.insert(
+                    "Range",
+                    if off < 0 {
+                        format!("bytes=-{}", -off)
+                    } else {
+                        format!("bytes={off}-{}", off as usize + len - 1)
+                    },
+                );
+                let r = ehttp::fetch_async(req).await.ok()?;
+                // 200 means the server ignored the header and sent the whole object
+                (r.status == 206 && r.bytes.len() == len).then_some(r.bytes)
+            }
+            #[cfg(not(target_arch = "wasm32"))]
+            Store::Dir(p) => {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut f = std::fs::File::open(p.join(key)).ok()?;
+                f.seek(if off < 0 {
+                    SeekFrom::End(off)
+                } else {
+                    SeekFrom::Start(off as u64)
+                })
+                .ok()?;
+                let mut buf = vec![0u8; len];
+                f.read_exact(&mut buf).ok()?;
+                Some(buf)
+            }
+            #[cfg(target_arch = "wasm32")]
+            Store::Fs(d) => d.get_range(key, off, len).await,
+        }
+    }
+
     pub async fn get(&self, key: &str) -> Option<Vec<u8>> {
         match self {
             Store::Http(base) => {
@@ -75,6 +115,28 @@ pub mod wasm_fs {
         }
 
         pub async fn get(&self, key: &str) -> Option<Vec<u8>> {
+            let file = self.file(key).await?;
+            let buf = JsFuture::from(file.array_buffer()).await.ok()?;
+            Some(js_sys::Uint8Array::new(&buf).to_vec())
+        }
+
+        /// `off` counts from the end when negative, as in `Store::get_range`.
+        pub async fn get_range(&self, key: &str, off: i64, len: usize) -> Option<Vec<u8>> {
+            let file = self.file(key).await?;
+            let start = if off < 0 {
+                file.size() + off as f64
+            } else {
+                off as f64
+            };
+            let blob = file
+                .slice_with_f64_and_f64(start, start + len as f64)
+                .ok()?;
+            let buf = JsFuture::from(blob.array_buffer()).await.ok()?;
+            let v = js_sys::Uint8Array::new(&buf).to_vec();
+            (v.len() == len).then_some(v)
+        }
+
+        async fn file(&self, key: &str) -> Option<web_sys::File> {
             let parts: Vec<&str> = key.split('/').filter(|s| !s.is_empty()).collect();
             let (last, dirs) = parts.split_last()?;
             let mut h = self.0.clone();
@@ -90,9 +152,7 @@ pub mod wasm_fs {
                 .ok()?
                 .dyn_into()
                 .ok()?;
-            let file: web_sys::File = JsFuture::from(fh.get_file()).await.ok()?.dyn_into().ok()?;
-            let buf = JsFuture::from(file.array_buffer()).await.ok()?;
-            Some(js_sys::Uint8Array::new(&buf).to_vec())
+            JsFuture::from(fh.get_file()).await.ok()?.dyn_into().ok()
         }
     }
 }

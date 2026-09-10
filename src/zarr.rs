@@ -289,16 +289,7 @@ impl Array {
         match &self.shard {
             None => self.plain(&self.chain.decode(raw)?, &eff),
             Some(sh) => {
-                // `want` in this chunk's own coordinates
-                let local: Vec<(usize, usize)> = (0..eff.len())
-                    .map(|i| {
-                        let g = ci[i] * self.chunks[i];
-                        (
-                            want[i].0.saturating_sub(g).min(eff[i]),
-                            want[i].1.saturating_sub(g).min(eff[i]),
-                        )
-                    })
-                    .collect();
+                let local = self.local_want(ci, want, &eff);
                 self.unshard(sh, raw, &eff, &local)
             }
         }
@@ -334,6 +325,115 @@ impl Array {
         }
     }
 
+    /// Grid of inner chunks inside one shard.
+    fn grid(&self, sh: &Shard) -> Vec<usize> {
+        self.chunks
+            .iter()
+            .zip(&sh.inner)
+            .map(|(c, i)| c.div_ceil(*i))
+            .collect()
+    }
+
+    /// Origin of inner chunk `s` inside the shard, C order over `grid`.
+    fn sub_base(&self, sh: &Shard, grid: &[usize], s: usize) -> Vec<usize> {
+        let rank = self.chunks.len();
+        let mut base = vec![0usize; rank];
+        let mut rem = s;
+        for i in (0..rank).rev() {
+            base[i] = rem % grid[i] * sh.inner[i];
+            rem /= grid[i];
+        }
+        base
+    }
+
+    /// Where the shard index lives: `(off, len)`, `off` negative when it sits at the
+    /// end (a suffix range). `None` when the array is not sharded.
+    pub fn index_span(&self) -> Option<(i64, usize)> {
+        let sh = self.shard.as_ref()?;
+        let n: usize = self.grid(sh).iter().product();
+        let len = n * 16 + if sh.index_crc { 4 } else { 0 };
+        Some((if sh.index_at_end { -(len as i64) } else { 0 }, len))
+    }
+
+    /// How many inner chunks one shard holds.
+    pub fn inner_count(&self) -> usize {
+        self.shard
+            .as_ref()
+            .map_or(1, |sh| self.grid(sh).iter().product())
+    }
+
+    /// The inner chunks of shard `ci` that `want` actually touches, as
+    /// `(inner index, byte offset, length)` into the stored object.
+    ///
+    /// This is what makes a 5D store browsable: a shard is often a whole z stack
+    /// (or ten planes) while the view wants one plane of it, and the plane is a few
+    /// tens of KB of a many-MB object.
+    pub fn wanted_inner(
+        &self,
+        index: &[u8],
+        ci: &[usize],
+        want: &[(usize, usize)],
+    ) -> Vec<(usize, u64, u64)> {
+        let Some(sh) = &self.shard else { return vec![] };
+        let (rank, eff) = (self.chunks.len(), self.clipped(ci));
+        let grid = self.grid(sh);
+        let local: Vec<(usize, usize)> = self.local_want(ci, want, &eff);
+        let mut out = vec![];
+        for s in 0..grid.iter().product::<usize>() {
+            let Some(e) = index.get(s * 16..s * 16 + 16) else {
+                break;
+            };
+            let off = u64::from_le_bytes(e[..8].try_into().unwrap());
+            let len = u64::from_le_bytes(e[8..].try_into().unwrap());
+            if off == u64::MAX || len == 0 {
+                continue; // empty inner chunk: the fill value covers it
+            }
+            let base = self.sub_base(sh, &grid, s);
+            if (0..rank).any(|i| {
+                base[i] >= eff[i] || base[i] >= local[i].1 || base[i] + sh.inner[i] <= local[i].0
+            }) {
+                continue;
+            }
+            out.push((s, off, len));
+        }
+        out
+    }
+
+    /// `want`, in the chunk's own coordinates.
+    fn local_want(
+        &self,
+        ci: &[usize],
+        want: &[(usize, usize)],
+        eff: &[usize],
+    ) -> Vec<(usize, usize)> {
+        (0..eff.len())
+            .map(|i| {
+                let g = ci[i] * self.chunks[i];
+                (
+                    want[i].0.saturating_sub(g).min(eff[i]),
+                    want[i].1.saturating_sub(g).min(eff[i]),
+                )
+            })
+            .collect()
+    }
+
+    /// Builds the chunk's in-bounds box out of individually fetched inner chunks,
+    /// as `wanted_inner` listed them. Everything else keeps the fill value.
+    pub fn decode_parts(&self, ci: &[usize], parts: &[(usize, &[u8])]) -> Result<Vec<f32>, String> {
+        let sh = self.shard.as_ref().ok_or("not a sharded array")?;
+        let eff = self.clipped(ci);
+        if eff.is_empty() || eff.contains(&0) {
+            return Ok(vec![]);
+        }
+        let grid = self.grid(sh);
+        let mut out = vec![self.fill; eff.iter().product()];
+        for (s, raw) in parts {
+            let base = self.sub_base(sh, &grid, *s);
+            self.place_inner(sh, &base, &sh.codecs.decode(raw)?, &eff, &mut out)?;
+        }
+        Ok(out)
+    }
+
     /// Expands a shard by decoding the inner chunks that reach into the array.
     fn unshard(
         &self,
@@ -343,12 +443,7 @@ impl Array {
         want: &[(usize, usize)],
     ) -> Result<Vec<f32>, String> {
         let rank = self.chunks.len();
-        let grid: Vec<usize> = self
-            .chunks
-            .iter()
-            .zip(&sh.inner)
-            .map(|(c, i)| c.div_ceil(*i))
-            .collect();
+        let grid = self.grid(sh);
         let nsub: usize = grid.iter().product();
         let idx_len = nsub * 16 + if sh.index_crc { 4 } else { 0 };
         if raw.len() < idx_len {
@@ -367,13 +462,7 @@ impl Array {
             if off == u64::MAX || len == 0 {
                 continue; // empty inner chunk: keep the fill value
             }
-            // position of this inner chunk inside the shard, C order over `grid`
-            let mut base = vec![0usize; rank];
-            let mut rem = s;
-            for i in (0..rank).rev() {
-                base[i] = rem % grid[i] * sh.inner[i];
-                rem /= grid[i];
-            }
+            let base = self.sub_base(sh, &grid, s);
             if (0..rank).any(|i| base[i] >= want[i].1 || base[i] + sh.inner[i] <= want[i].0) {
                 continue; // outside the array, or outside what the caller asked for
             }
@@ -381,37 +470,53 @@ impl Array {
             let bytes = sh
                 .codecs
                 .decode(raw.get(a..b).ok_or("shard index out of range")?)?;
-            // walk only the part of the inner chunk that lands inside the array:
-            // shards are mostly padding here, so touching all of it is wasteful
-            let lim: Vec<usize> = (0..rank)
-                .map(|i| sh.inner[i].min(eff[i] - base[i]))
-                .collect();
-            let (si, di) = (strides(&sh.inner), strides(eff));
-            let dst0: usize = (0..rank).map(|i| base[i] * di[i]).sum();
-            let (sz, big) = (self.dtype.size(), sh.codecs.big);
-            let run = lim[rank - 1];
-            let mut sub = vec![0usize; rank];
-            'e: loop {
-                let src: usize = (0..rank).map(|i| sub[i] * si[i]).sum();
-                let dst: usize = dst0 + (0..rank).map(|i| sub[i] * di[i]).sum::<usize>();
-                let row = bytes
-                    .get(src * sz..(src + run) * sz)
-                    .ok_or("chunk shorter than its shape")?;
-                for (o, b) in out[dst..dst + run].iter_mut().zip(row.chunks_exact(sz)) {
-                    *o = self.dtype.read(b, big);
-                }
-                // the last axis was the run, so the odometer skips it
-                for i in (0..rank - 1).rev() {
-                    sub[i] += 1;
-                    if sub[i] < lim[i] {
-                        continue 'e;
-                    }
-                    sub[i] = 0;
-                }
-                break;
-            }
+            self.place_inner(sh, &base, &bytes, eff, &mut out)?;
         }
         Ok(out)
+    }
+
+    /// Copies one decoded inner chunk into the shard's in-bounds buffer.
+    fn place_inner(
+        &self,
+        sh: &Shard,
+        base: &[usize],
+        bytes: &[u8],
+        eff: &[usize],
+        out: &mut [f32],
+    ) -> Result<(), String> {
+        let rank = self.chunks.len();
+        if (0..rank).any(|i| base[i] >= eff[i]) {
+            return Ok(()); // wholly outside the array
+        }
+        // walk only the part of the inner chunk that lands inside the array:
+        // shards are mostly padding here, so touching all of it is wasteful
+        let lim: Vec<usize> = (0..rank)
+            .map(|i| sh.inner[i].min(eff[i] - base[i]))
+            .collect();
+        let (si, di) = (strides(&sh.inner), strides(eff));
+        let dst0: usize = (0..rank).map(|i| base[i] * di[i]).sum();
+        let (sz, big) = (self.dtype.size(), sh.codecs.big);
+        let run = lim[rank - 1];
+        let mut sub = vec![0usize; rank];
+        'e: loop {
+            let src: usize = (0..rank).map(|i| sub[i] * si[i]).sum();
+            let dst: usize = dst0 + (0..rank).map(|i| sub[i] * di[i]).sum::<usize>();
+            let row = bytes
+                .get(src * sz..(src + run) * sz)
+                .ok_or("chunk shorter than its shape")?;
+            for (o, b) in out[dst..dst + run].iter_mut().zip(row.chunks_exact(sz)) {
+                *o = self.dtype.read(b, big);
+            }
+            // the last axis was the run, so the odometer skips it
+            for i in (0..rank - 1).rev() {
+                sub[i] += 1;
+                if sub[i] < lim[i] {
+                    continue 'e;
+                }
+                sub[i] = 0;
+            }
+            return Ok(());
+        }
     }
 }
 
@@ -472,6 +577,26 @@ mod tests {
             9.0, 9.0, 15.0, 16.0,
         ];
         assert_eq!(v, want);
+
+        // and the partial path: only the inner chunks a ROI touches, read by their
+        // index entries, must give the same voxels as decoding the whole shard.
+        let (off, len) = a.index_span().unwrap();
+        assert_eq!((off, len), (-64, 64));
+        let idx = &data[data.len() - len..];
+        let roi = [(2, 4), (0, 2)]; // bottom-left inner chunk only: the empty one
+        assert!(a.wanted_inner(idx, &[0, 0], &roi).is_empty());
+        let roi = [(0, 2), (2, 4)]; // top-right inner chunk
+        let parts = a.wanted_inner(idx, &[0, 0], &roi);
+        assert_eq!(parts.len(), 1);
+        let got: Vec<(usize, &[u8])> = parts
+            .iter()
+            .map(|(s, o, l)| (*s, &data[*o as usize..(o + l) as usize]))
+            .collect();
+        let part = a.decode_parts(&[0, 0], &got).unwrap();
+        let full = a.decode(&[0, 0], &data, &roi).unwrap();
+        assert_eq!(part, full);
+        assert_eq!(part[2], 5.0); // the wanted chunk landed
+        assert_eq!(part[0], 9.0); // everything else is the fill value
     }
 
     /// Writers declare chunks bigger than the array; decode must clip, not allocate
