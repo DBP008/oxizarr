@@ -740,20 +740,21 @@ impl Doc {
         }
     }
 
+    /// What a load in flight is doing, for the dev panel's progress bar.
+    fn busy(&self) -> Option<(&'static str, f32)> {
+        let what = match (self.busy_base, self.busy_detail) {
+            (true, _) => "loading",
+            (_, true) => "streaming",
+            _ => return None,
+        };
+        Some((what, self.progress.load(Ordering::Relaxed) as f32 / 100.0))
+    }
+
     /// Everything the dev panel shows for this image: where the last load's time went,
     /// what is on the GPU, and what the view is asking for. The first thing to look at
     /// when the level stops improving as you zoom.
     fn dev_lines(&self) -> Vec<String> {
         let mut out = Vec::new();
-        if self.busy_base || self.busy_detail {
-            let p = self.progress.load(Ordering::Relaxed);
-            let what = if self.busy_base {
-                "loading"
-            } else {
-                "streaming"
-            };
-            out.push(format!("{what} {p}%"));
-        }
         if !self.timing.is_empty() {
             out.push(self.timing.clone());
         }
@@ -822,15 +823,6 @@ impl Doc {
         ui.label(RichText::new(short(&self.title, 34)).strong())
             .on_hover_text(&self.title);
         ui.label(RichText::new(&self.status).small());
-        // only the first load blocks the view; streaming progress lives in the dev panel
-        if self.busy_base {
-            let p = self.progress.load(Ordering::Relaxed) as f32 / 100.0;
-            ui.add(
-                egui::ProgressBar::new(p)
-                    .desired_height(16.0)
-                    .text(RichText::new("loading").small()),
-            );
-        }
         let Some(img) = self.img.clone() else { return };
         ui.separator();
         let mut reload = false;
@@ -1122,6 +1114,13 @@ impl App {
             .show(ctx, |ui| {
                 for d in self.docs.iter().filter(|d| d.visible) {
                     ui.label(RichText::new(short(&d.title, 34)).small().strong());
+                    if let Some((what, p)) = d.busy() {
+                        ui.add(
+                            egui::ProgressBar::new(p)
+                                .desired_height(14.0)
+                                .text(RichText::new(what).small()),
+                        );
+                    }
                     for l in d.dev_lines() {
                         ui.label(RichText::new(l).small().color(Color32::from_gray(150)));
                     }

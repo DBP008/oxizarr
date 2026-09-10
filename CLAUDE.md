@@ -73,9 +73,10 @@ eframe defaults to WebGL2 baseline limits, which cap 3D textures at **256** voxe
    which is the whole plane, and costs several pyramid levels of detail.
 
 The **Dev** panel (top bar, next to Setup; off by default) is the window onto all of
-this: `Doc::dev_lines` prints streaming progress, the last load's timing, the ROI on
-the GPU against the one `desired()` wants, the level's shape with its chunk and
-shard, and `visible_box`. A wrong ROI is obvious there and nowhere else.
+this: `Doc::busy` gives it the progress bar for whichever load is in flight, and
+`Doc::dev_lines` the last load's timing, the ROI on the GPU against the one
+`desired()` wants, the level's shape with its chunk and shard, and `visible_box`.
+A wrong ROI is obvious there and nowhere else. The sidebar keeps only the status line.
 
 `Doc::stream()` debounces 0.25 s after the target stops changing, so a drag does not
 chase itself. `load_roi` fetches 16 chunks at a time (`futures_util::join_all`) — a
