@@ -1,0 +1,217 @@
+# CLAUDE.md — technical notes
+
+Working notes for this repo: how it fits together, the things that were hard to get
+right, and how to check you have not broken them. `README.md` is the user-facing doc.
+
+## Shape of the thing
+
+A browser OME-NGFF viewer: Rust → WebAssembly, egui for the UI, one wgpu pipeline for
+the pixels. It also builds native, which is the fastest way to debug the data path.
+
+| file | responsibility |
+| --- | --- |
+| `src/main.rs` | eframe boot (native + wasm) and the wgpu device request |
+| `src/store.rs` | byte sources: HTTP, File System Access API, native fs. One async `get` |
+| `src/codec.rs` | blosc / zstd / gzip / zlib and the blosc shuffle filters |
+| `src/zarr.rs` | Zarr v2 + v3 array metadata, chunk keys, sharding, chunk → `f32` |
+| `src/ngff.rs` | OME metadata, the document model, and the ROI loader |
+| `src/render.rs` | wgpu resources, uniforms, and the egui paint callback |
+| `src/shader.wgsl` | slice + ray-march + colormaps, one shader for every mode |
+| `src/app.rs` | egui: top bar, sidebar, tiling, per-image state |
+
+Everything is pure Rust on purpose — see [Why no zarrs](#why-not-zarrs).
+
+## Rendering
+
+**One pipeline, two of everything.** Two 3D textures are bound at once per image:
+`base` (whole image, coarsest level) and `det` (the region in view, finest level that
+fits). The fragment shader prefers `det` where it reaches and falls back to `base`, so
+pan and zoom never leave a hole. A second pipeline with `ALPHA_BLENDING` draws overlays;
+`Draw.over` picks between them.
+
+**Texture layout.** `R8Unorm` 3D, channels interleaved along z: `layer = z * nc + c`.
+Sampling is `textureLoad` (nearest), which is what microscopy wants and avoids channels
+bleeding into each other across the packed z axis.
+
+**Uniform slots.** One `Uni` block per viewport, addressed with a dynamic offset.
+`slot = doc.slot_base + view`, where `slot_base` is assigned while tiling and `view` is
+0..3 (three slices + the volume). `VIEWS * TILES = 64` slots of `STRIDE = 1024` bytes.
+
+**Modes** live in `u.cam.w`: 0 = axis-aligned slice, 1 = ray-march. `u.misc` carries
+overlay opacity and an overlay flag; `shade()` returns colour plus coverage so the
+overlay pass has something to blend with.
+
+**Colormaps** are polynomial fits (Matt Zucker's coefficients) evaluated in the shader —
+no LUT texture. Id 6 is `labels`: the stored byte *is* the id, 0 is transparent, and the
+hue is `fract(id * 0.618…)` so neighbouring ids never get neighbouring colours. Layered
+colormaps are multiplied by intensity so their floor colour does not wash out other
+channels; a colormap alone is shown as it really is.
+
+### GPU limits
+
+eframe defaults to WebGL2 baseline limits, which cap 3D textures at **256** voxels.
+`main.rs` requests `adapter.limits()` instead. `App::max_3d` carries the real limit and
+`Doc::fits` refuses anything larger, plus a 48 M voxel budget.
+
+## Streaming
+
+`Doc::desired()` decides what to load:
+
+1. `visible_box()` — the normalised interval each axis needs, unioned over the live
+   viewports, padded 10%. In 2D that is one z plane; in Ortho it spans all three axes
+   (which is why Ortho settles on a coarser level); in 3D it is everything.
+2. Level — the coarsest level whose voxel size is still ≤ the screen's units-per-pixel,
+   so roughly one texel per pixel.
+3. Snap the box to chunk boundaries, then coarsen the level until it `fits()`.
+
+`Doc::stream()` debounces 0.25 s after the target stops changing, so a drag does not
+chase itself. `load_roi` fetches 16 chunks at a time (`futures_util::join_all`) — a
+z-stack is hundreds of chunks and one round trip each is unusable remotely.
+
+**Cache** is compressed chunks, keyed `"{store}#{path}"` — the store prefix matters,
+several images share one cache and chunk paths collide. 96 MB budget, dropped wholesale
+when exceeded (`ponytail:` marked; an LRU only pays if it thrashes).
+
+**Quantisation.** Voxels become `u8` against a per-channel range. That range is locked
+from the first volume of an image (`Doc::norm`) so a timelapse does not auto-level and
+flicker. Label images skip rescaling entirely: `v as i64 as u8` keeps ids as ids.
+
+## The document model
+
+`Doc` is one open image: its store, pyramid, streaming state, mode, camera, crosshair,
+timepoint, channels, and its slot in the renderer (`Resources.docs`, keyed by doc id,
+purged in `update` when an image closes).
+
+* **Overlays** — `Doc::overlay_on` points at a host. `viewport()` records a `Panel` per
+  viewport (rect + the uniform geometry); `draw_over()` replays those with the overlay's
+  own textures. The host's `placed`/`cross`/`mode` are copied into the overlay first, so
+  it streams the same region from its own pyramid.
+* **Tiling** — visible non-overlay docs fill the central panel. Column count minimises
+  cell aspect distortion; `cols`/`rows` fractions are draggable and reset when the grid
+  shape changes.
+* **Sync** — `sync_views` copies pan, zoom, crosshair and camera from the active doc to
+  every other one with the same level-0 dims, every frame.
+
+## Codec landmines
+
+All of these cost real debugging. Do not "simplify" them without reading this.
+
+**Block offsets in a blosc chunk are not in increasing order.** You cannot take the next
+offset as the current block's end. A real IDR chunk has offsets `[7435, 36, 4023, 12916,
+2895]`. The stream count comes from blosc's own rule (`blosc_d` in c-blosc):
+
+```
+split   = (flags & 0x10) == 0            # bit 4 is "dont_split"
+nsplits = split && typesize <= 16 && blocksize/typesize >= 128 && !leftover
+          ? typesize : 1
+```
+
+then read exactly that many length-prefixed streams from the offset. A stream whose
+length equals `neblock` is stored uncompressed.
+
+**Compressor ids in the header are *format* codes, not compcodes:**
+`0 blosclz, 1 lz4, 2 snappy, 3 zlib, 4 zstd`. Getting this wrong silently picks the
+wrong decompressor.
+
+**Byte shuffle is a no-op at typesize 1; bit shuffle is not.** c-blosc gates `doshuffle`
+on `typesize > 1` but `dobitshuffle` only on `blocksize >= typesize`. Skipping bitshuffle
+at typesize 1 turns a uint8 image into noise.
+
+**Blosc skips bitshuffle entirely** unless the block holds a whole number of 8-element
+groups (`blosc_internal_bitshuffle`). Applying it anyway corrupts the tail block.
+
+**Bitshuffle is a plain full bit transpose**, LSB-first: `out_bit = B * n + i` for bit
+`B` of element `i`. Derived empirically against the reference; the three-step
+`trans_byte_elem → trans_bit_byte → trans_bitrow_eight` composition reduces to it.
+
+**Chunk shapes can exceed the array.** Some IDR v0.5 arrays are 64×64 with a 2048×2048
+chunk. `Array::clipped()` gives the in-bounds box and `decode` only materialises that —
+otherwise one chunk allocates 167 MB and the tab dies.
+
+**Sharding** (`sharding_indexed`): index of `(offset, len)` u64 pairs, at the end unless
+`index_location` says start, plus 4 bytes when `index_codecs` include crc32c.
+`offset == u64::MAX` means an empty inner chunk (use the fill value). `unshard` walks
+only the in-bounds part of each inner chunk — shards here are mostly padding.
+
+## Metadata
+
+`ome_zarr_metadata` reads multiscales, axes, coordinate transforms, labels,
+`image-label`, plates, wells and the bioformats2raw layout. `parse_ome` normalises its
+v0.4 and v0.5 types (distinct, identical field sets) into one `Ome` struct.
+
+Two deliberate exceptions:
+
+* **`omero` is removed from the attributes before the strict parse** and read loosely.
+  The crate's `Color::from_str` demands exactly 6 characters, and `Window` demands all
+  four of min/max/start/end — either failure would otherwise take the axes and scales
+  down with it, since they are in the same document.
+* **Pre-0.4 files** have no `axes` and a version the crate refuses. `legacy()` picks up
+  levels, scales, labels and the `image-label` flag; the caller falls back to the
+  canonical `tczyx` tail by rank. `Image::legacy` surfaces this in the UI rather than
+  degrading silently.
+
+Where a bioformats2raw container declares `series`, that list is used; otherwise paths
+are probed until one 404s.
+
+## Why not zarrs
+
+`zarrs` is the real Zarr library, and its `blosc` feature pulls `blosc-src` → C
+zstd/lz4/zlib/snappy. Reproduced here:
+
+```
+zarrs 0.23, default features       → error: failed to run custom build command for `zstd-sys`
+                                     error occurred in cc-rs: failed to find tool "clang"
+zarrs, no-default + ["blosc", …]   → same
+zarrs, no-default + ["gzip", …]    → builds for wasm32 fine
+```
+
+The pure-Rust `blusc 0.0.6` (which zarrs also depends on) panics on real IDR data —
+`internal/mod.rs:642` computes `bstarts[i + 1] - src_offset`, the exact unordered-offset
+bug documented above, and underflows. Revisit if that is fixed upstream.
+
+## Testing
+
+`cargo test` — no network, all fixtures inline or in `tests/data`:
+
+| test | pins |
+| --- | --- |
+| `codec::blosc_lz4_shuffle_unordered_blocks` | a real 16 KB IDR chunk with out-of-order block offsets |
+| `zarr::blosc_zstd_bitshuffle_roundtrip` | zstd + bitshuffle against zarr-python ground truth |
+| `zarr::sharding_indexed` | a hand-built shard with an empty inner chunk |
+| `zarr::chunk_larger_than_array` | clipping when the chunk shape exceeds the array |
+| `ngff::parses_v0_5` / `parses_pre_0_4` | both metadata paths |
+| `ngff::bad_omero_does_not_poison_the_parse` | a malformed colour must not cost the axes |
+| `ngff::loads_the_sample_dataset` | end-to-end load of a local dataset |
+| `ngff::roi_matches_the_full_read` | a streamed tile equals the same window of a full read |
+
+The last one is the important one — it is what makes streaming safe.
+
+Two tests read a dataset from a sibling `ome-ngff-holoviews` checkout. If that moves,
+they fail; the paths are at the top of `ngff::tests`.
+
+### Browser checks
+
+Rendering can only be verified in a browser. The harness used throughout:
+
+```sh
+trunk build --release --dist /tmp/pwdist --public-url /dist/
+# serve a dir containing dist -> /tmp/pwdist, then drive chromium headless
+uv run --with playwright python shot.py "http://localhost:8731/dist/#<store url>" out.png 30000
+```
+
+with `--enable-unsafe-swiftshader --use-angle=swiftshader`, which exercises the **WebGL2
+fallback** path (headless chromium has no WebGPU). Sweeping the IDR v0.5 catalog plus a
+v0.4 and a v0.1 dataset is how every format bug above was found.
+
+**If `trunk serve` is running in another terminal it rebuilds `dist/` underneath you**,
+which blanks test pages and causes intermittent `No such file or directory` build
+failures. Build to a private `--dist` directory instead of fighting it.
+
+## Ceilings
+
+Marked with `ponytail:` in the source where they sit:
+
+* Cache eviction is all-or-nothing.
+* `bitunshuffle` is a scalar bit loop, ~2 ms per 256 KB chunk.
+* Zarr v2 filters, blosclz, and alpha-composited 3D are not implemented.
+* The coarsest pyramid level must fit in one 3D texture.

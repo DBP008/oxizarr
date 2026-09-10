@@ -1,95 +1,119 @@
-# ome-ngff-viewer
+# OME-NGFF viewer
 
-A multi-channel OME-NGFF / OME-Zarr viewer written in Rust, running entirely in the
-browser as WebAssembly. WebGPU when the browser has it, WebGL2 otherwise — same code
-either way. It also builds as a normal desktop app.
+A multi-channel viewer for OME-NGFF / OME-Zarr images that runs entirely in your
+browser. Nothing is uploaded and no server is involved: the page fetches the chunks it
+needs directly from wherever the data lives, and draws them on the GPU.
 
 ![screenshot](docs/screenshot.png)
 
-## What it does
-
-* **Several images at once**: a top bar lists everything you have open, each with a
-  show/hide toggle. Visible images tile the window — one fills it, two split it along
-  whichever axis leaves the panes squarest, and the dividers drag. Click a pane and the
-  sidebar switches to that image's controls. Images of the same size pan and zoom
-  together unless you turn *sync views* off.
-* **Labels**: an image's `labels` group is opened alongside it and pinned on top, each
-  id in its own colour with an opacity slider. Any two images of the same size can be
-  overlaid this way, not just segmentations — pick the host from the Images list.
-* **2D**, **orthoslice** (XY / XZ / YZ, draggable crosshair) and **full 3D** (maximum-intensity ray-march) modes
-* **Streaming multiscale**: the coarsest level is loaded as an always-present overview, and the
-  region you are looking at is refetched at the finest level that fits, swapping in as you pan and
-  zoom. Chunks are cached, fetched 16 at a time, and requests are debounced.
-* Multi-channel shading on the GPU: per-channel colour, a scientific colormap
-  (gray, viridis, plasma, inferno, magma) or a label palette, a two-handle contrast
-  range, and gamma
-* Time-lapse playback with a stable brightness across frames
-* Scale bar in physical units, and a one-click PNG screenshot
-* **Local folders** through the File System Access API (Chrome/Edge), **remote stores** over HTTP(S)
-* Plain images, **HCS plates** (well picker) and **bioformats2raw** series containers
-* Zarr v2 (`.zarray`/`.zattrs`) and v3 (`zarr.json`), including the **sharding** codec;
-  blosc (zstd/lz4/zlib, byte- and bit-shuffle), gzip, zstd, zlib, raw
-* OME-NGFF metadata via [`ome_zarr_metadata`](https://crates.io/crates/ome_zarr_metadata):
-  `multiscales`, axes and coordinate transforms, `labels`, plates and wells,
-  `bioformats2raw` series. Pre-0.4 files, which predate the typed schema, fall back to a
-  minimal reader; `omero` is read loosely on purpose, since writers treat it loosely.
-* Reports the graphics backend and browser capabilities in the sidebar
-
-## Layout of the app
-
-The top bar toggles the sidebar and each image's pane, and holds the scale-bar switch and
-the screenshot button. The sidebar has the setup form (store URL, mode) and the list of
-open images at the top, and below it the controls for whichever image is active: its
-resolution, z and t, gamma, and per-channel colour and contrast. Every image keeps its own
-mode, camera, crosshair, timepoint and channel settings.
-
-## Run it
+## Getting started
 
 ```sh
-cargo install trunk                 # once
-trunk serve --release               # http://localhost:8080
+cargo install trunk        # once
+trunk serve --release      # then open http://localhost:8080
 ```
 
-Desktop build (handy for debugging; pass a filesystem path in the URL box):
+Paste a store URL into the sidebar and press **Open remote**, or press **Open local
+folder…** to pick a directory on your own machine (Chrome and Edge only — the sidebar
+tells you whether your browser supports it).
 
-```sh
-cargo run --release
-```
-
-Open a dataset by pasting a URL into the sidebar, or deep-link to one:
+You can also link straight to a dataset:
 
 ```
 http://localhost:8080/#https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001240.zarr
 ```
 
-## Layout
+There is a desktop build too — `cargo run --release` — where the URL box also accepts a
+plain filesystem path.
 
-| file | what |
+## What it can open
+
+| | |
 | --- | --- |
-| `src/codec.rs` | blosc / zstd / gzip / zlib decoders and the blosc (bit)shuffle filters |
-| `src/zarr.rs` | Zarr v2 + v3 array metadata, chunk keys, chunk → `f32` |
-| `src/ngff.rs` | OME metadata (via `ome_zarr_metadata`) and the ROI loader |
-| `src/store.rs` | HTTP, File System Access API, and native-filesystem byte sources |
-| `src/render.rs` + `src/shader.wgsl` | one wgpu pipeline: slice view and ray-march |
-| `src/app.rs` | egui UI and viewer state |
+| **Spec versions** | OME-NGFF 0.1 through 0.5 (pre-0.4 files are read loosely and labelled as such) |
+| **Zarr** | v2 (`.zarray` / `.zattrs`) and v3 (`zarr.json`), including sharded arrays |
+| **Compression** | blosc (zstd, lz4, zlib, with byte or bit shuffle), zstd, gzip, zlib, uncompressed |
+| **Data types** | 8/16/32/64-bit integers, float32, float64 |
+| **Layouts** | single images, HCS plates (with a well picker), bioformats2raw series containers |
+| **Extras** | `labels` segmentation masks, `omero` channel names, colours and contrast windows, physical voxel sizes |
 
-`cargo test` checks the blosc/bitshuffle decoder and the loader against a real dataset
-(paths in the tests point at the sibling `ome-ngff-holoviews` checkout).
+Every v0.5 dataset in the [IDR OME-NGFF sample catalog](https://idr.github.io/ome-ngff-samples/)
+opens and renders.
 
-## How streaming works
+## Getting around
 
-Two 3D textures are bound at once. `base` holds the whole image at its coarsest level, so
-something is always on screen. `detail` holds the box the viewports currently cover, at the
-finest level that stays under the GPU's 3D texture limit and a 48 M voxel budget; the shader
-samples `detail` wherever it reaches and falls back to `base` elsewhere, so there is never a
-hole. In 2D mode the detail box is a single slab of z, which is what lets it reach full
-resolution on large images; in orthoslice mode it spans all three axes, so the level it can
-afford improves as you zoom in.
+### The top bar
 
-All nine v0.5 datasets in the [IDR OME-NGFF sample catalog](https://idr.github.io/ome-ngff-samples/)
-open and render, plain images and plates alike.
+`Setup` shows and hides the sidebar. Next to it is one button per open image — click one
+to show or hide that image's pane. On the right: **sync views**, **scale bar**, and
+**Save screenshot (PNG)**, which downloads exactly what you see.
 
-## Known limits
+### Panes
 
-Zarr v2 filters are not implemented, 3D is MIP only, and the coarsest pyramid level has to
-fit in a 3D texture (true for anything with a normal pyramid).
+Whatever is visible fills the window. One image takes all of it; two split it down the
+middle — side by side in a wide window, stacked in a tall one; more go into a grid. Drag
+the divider between panes to give one more room. Click a pane to make it active, and the
+sidebar switches to that image's controls.
+
+### Viewing modes
+
+Pick per image with **MODE** in the sidebar.
+
+* **2D** — one plane. Use the `z` slider to move through a stack.
+* **Ortho** — XY, XZ and YZ through a shared crosshair.
+* **3D** — a maximum-intensity projection you can orbit.
+
+| | 2D / Ortho | 3D |
+| --- | --- | --- |
+| scroll | zoom at the pointer | move closer or further away |
+| left-drag | pan | orbit |
+| click | move the crosshair (Ortho) | — |
+| drag on a crosshair line | move the crosshair | — |
+
+In Ortho the three panels share one zoom, so they stay in step.
+
+### Channels
+
+Each channel has an on/off box, a name in its own colour, a colormap, and a two-handle
+contrast range. Choose **solid** for a single colour (the swatch next to it sets which)
+or one of **gray, viridis, plasma, inferno, magma**. On its own a colormap is drawn as
+it really is; layered over other channels it fades to black at the low end so it does not
+wash them out. **gamma** applies to the whole image.
+
+### Labels and overlays
+
+If an image has a `labels` group, each mask opens with it and is drawn on top, every id
+in its own colour. Select the label in the sidebar to set its **opacity** or hide it.
+
+The same works for any two images of the same size: pick the host from the dropdown in
+the **Images** list and one is drawn over the other, sharing its pan, zoom and slice.
+
+### Several images at once
+
+Images of the same size pan and zoom together, so you can compare them side by side.
+Turn that off with **sync views** in the top bar. Everything else — mode, timepoint,
+channel colours, contrast — stays per image.
+
+### Time lapse
+
+Images with a time axis get a `t` slider and a ▶ button. Brightness is locked to the
+first frame's range, so the sequence does not flicker as you play it.
+
+## Large images
+
+You never wait for a whole dataset. The coarsest pyramid level loads first so there is
+always something on screen, and the region you are looking at is fetched at the finest
+resolution that fits, swapping in as you pan and zoom. The line under **gamma** tells you
+which level and which region are currently loaded.
+
+In 2D that region is a single plane, so it reaches full resolution even on very large
+images. Orthoslice needs all three axes at once, so it settles on a coarser level until
+you zoom in.
+
+## Limits
+
+* Zarr v2 *filters* (as opposed to compressors) are not implemented.
+* 3D is maximum-intensity only — no alpha compositing or lighting.
+* The coarsest pyramid level has to fit in one GPU 3D texture, which is true of anything
+  with a normal pyramid but not of a huge single-level image.
+* WebGPU is used when the browser has it, WebGL2 otherwise; the sidebar reports which.
