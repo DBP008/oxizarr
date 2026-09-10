@@ -46,24 +46,16 @@ impl Store {
     }
 }
 
-/// File System Access API through raw JS reflection: web-sys' bindings for it are
-/// still behind `web_sys_unstable_apis`, and this is smaller than the build flag.
+/// File System Access API. The bindings are behind `--cfg=web_sys_unstable_apis`,
+/// set for wasm32 in `.cargo/config.toml`.
 #[cfg(target_arch = "wasm32")]
 pub mod wasm_fs {
-    use wasm_bindgen::{JsCast, JsValue};
+    use wasm_bindgen::JsCast;
     use wasm_bindgen_futures::JsFuture;
+    use web_sys::{FileSystemDirectoryHandle as DirHandle, FileSystemFileHandle as FileHandle};
 
     #[derive(Clone)]
-    pub struct Dir(JsValue);
-
-    async fn call(obj: &JsValue, method: &str, arg: Option<&JsValue>) -> Result<JsValue, JsValue> {
-        let f: js_sys::Function = js_sys::Reflect::get(obj, &method.into())?.dyn_into()?;
-        let p = match arg {
-            Some(a) => f.call1(obj, a)?,
-            None => f.call0(obj)?,
-        };
-        JsFuture::from(js_sys::Promise::from(p)).await
-    }
+    pub struct Dir(DirHandle);
 
     pub fn supported() -> bool {
         web_sys::window()
@@ -73,32 +65,33 @@ pub mod wasm_fs {
 
     /// Prompts the user for a directory. `None` if they cancel or the API is missing.
     pub async fn pick() -> Option<Dir> {
-        let w = web_sys::window()?;
-        call(&w, "showDirectoryPicker", None).await.ok().map(Dir)
+        let p = web_sys::window()?.show_directory_picker().ok()?;
+        JsFuture::from(p).await.ok()?.dyn_into().ok().map(Dir)
     }
 
     impl Dir {
         pub fn name(&self) -> String {
-            js_sys::Reflect::get(&self.0, &"name".into())
-                .ok()
-                .and_then(|v| v.as_string())
-                .unwrap_or_default()
+            self.0.name()
         }
 
         pub async fn get(&self, key: &str) -> Option<Vec<u8>> {
-            let mut h = self.0.clone();
             let parts: Vec<&str> = key.split('/').filter(|s| !s.is_empty()).collect();
             let (last, dirs) = parts.split_last()?;
+            let mut h = self.0.clone();
             for d in dirs {
-                h = call(&h, "getDirectoryHandle", Some(&(*d).into()))
+                h = JsFuture::from(h.get_directory_handle(d))
                     .await
+                    .ok()?
+                    .dyn_into()
                     .ok()?;
             }
-            let fh = call(&h, "getFileHandle", Some(&(*last).into()))
+            let fh: FileHandle = JsFuture::from(h.get_file_handle(last))
                 .await
+                .ok()?
+                .dyn_into()
                 .ok()?;
-            let file = call(&fh, "getFile", None).await.ok()?;
-            let buf = call(&file, "arrayBuffer", None).await.ok()?;
+            let file: web_sys::File = JsFuture::from(fh.get_file()).await.ok()?.dyn_into().ok()?;
+            let buf = JsFuture::from(file.array_buffer()).await.ok()?;
             Some(js_sys::Uint8Array::new(&buf).to_vec())
         }
     }

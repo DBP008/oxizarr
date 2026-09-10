@@ -76,46 +76,37 @@ impl DType {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Comp {
-    None,
-    Blosc,
-    Gzip,
-    Zstd,
-    Zlib,
+/// A decompressor, by the name Zarr knows it by. `None` for stored-as-is.
+fn compressor(name: &str) -> Option<Decomp> {
+    match name {
+        "blosc" => Some(codec::blosc),
+        "gzip" => Some(codec::gzip),
+        "zstd" => Some(codec::zstd),
+        "zlib" => Some(codec::zlib),
+        _ => None,
+    }
 }
+
+type Decomp = fn(&[u8]) -> Result<Vec<u8>, String>;
 
 /// A bytes -> bytes codec chain: at most one compressor, plus endianness and an
 /// optional trailing checksum. That is every chain OME-Zarr actually writes.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Default)]
 struct Chain {
     big: bool,
-    comp: Comp,
+    comp: Option<Decomp>,
     crc: bool,
-}
-
-impl Default for Chain {
-    fn default() -> Self {
-        Chain {
-            big: false,
-            comp: Comp::None,
-            crc: false,
-        }
-    }
 }
 
 impl Chain {
     fn parse(list: &[Value]) -> Result<Chain, String> {
         let mut c = Chain::default();
         for e in list {
-            match e["name"].as_str().unwrap_or("") {
+            let n = e["name"].as_str().unwrap_or("");
+            match n {
                 "bytes" => c.big = e["configuration"]["endian"] == "big",
-                "blosc" => c.comp = Comp::Blosc,
-                "gzip" => c.comp = Comp::Gzip,
-                "zstd" => c.comp = Comp::Zstd,
-                "zlib" => c.comp = Comp::Zlib,
                 "crc32c" => c.crc = true,
-                n => return Err(format!("unsupported codec `{n}`")),
+                _ => c.comp = Some(compressor(n).ok_or(format!("unsupported codec `{n}`"))?),
             }
         }
         Ok(c)
@@ -127,13 +118,7 @@ impl Chain {
         } else {
             raw
         };
-        match self.comp {
-            Comp::None => Ok(raw.to_vec()),
-            Comp::Blosc => codec::blosc(raw),
-            Comp::Gzip => codec::gzip(raw),
-            Comp::Zstd => codec::zstd(raw),
-            Comp::Zlib => codec::zlib(raw),
-        }
+        self.comp.map_or_else(|| Ok(raw.to_vec()), |f| f(raw))
     }
 }
 
@@ -173,12 +158,9 @@ impl Array {
     pub fn parse(json: &Value) -> Result<Array, String> {
         let v3 = json.get("zarr_format").and_then(|v| v.as_u64()) != Some(2);
         let shape = usizes(&json["shape"]).ok_or("no shape")?;
-        let (dt_key, chunk_key) = if v3 {
-            ("data_type", "")
-        } else {
-            ("dtype", "chunks")
-        };
-        let dtype_str = json[dt_key].as_str().ok_or("no dtype")?;
+        let dtype_str = json[if v3 { "data_type" } else { "dtype" }]
+            .as_str()
+            .ok_or("no dtype")?;
         let (dtype, big) = DType::parse(dtype_str).ok_or(format!("dtype {dtype_str}"))?;
         let mut a = Array {
             shape,
@@ -186,8 +168,7 @@ impl Array {
             dtype,
             chain: Chain {
                 big,
-                comp: Comp::None,
-                crc: false,
+                ..Default::default()
             },
             shard: None,
             prefix: "",
@@ -231,7 +212,7 @@ impl Array {
                 }
             }
         } else {
-            a.chunks = usizes(&json[chunk_key]).ok_or("no chunks")?;
+            a.chunks = usizes(&json["chunks"]).ok_or("no chunks")?;
             if let Some(s) = json["dimension_separator"].as_str() {
                 a.sep = s.into();
             }
@@ -241,14 +222,9 @@ impl Array {
             {
                 return Err("zarr v2 filters not supported".into());
             }
-            a.chain.comp = match json["compressor"]["id"].as_str() {
-                None => Comp::None,
-                Some("blosc") => Comp::Blosc,
-                Some("gzip") => Comp::Gzip,
-                Some("zstd") => Comp::Zstd,
-                Some("zlib") => Comp::Zlib,
-                Some(n) => return Err(format!("unsupported compressor `{n}`")),
-            };
+            if let Some(n) = json["compressor"]["id"].as_str() {
+                a.chain.comp = Some(compressor(n).ok_or(format!("unsupported compressor `{n}`"))?);
+            }
         }
         if a.chunks.len() != a.shape.len() {
             return Err("chunk/shape rank mismatch".into());

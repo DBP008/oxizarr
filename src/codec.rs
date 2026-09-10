@@ -2,29 +2,22 @@
 //! No C deps, so wasm32-unknown-unknown builds with zero toolchain fuss.
 use std::io::Read;
 
-pub fn zstd(src: &[u8]) -> Result<Vec<u8>, String> {
+fn drain(mut r: impl Read) -> Result<Vec<u8>, String> {
     let mut out = Vec::new();
-    ruzstd::decoding::StreamingDecoder::new(src)
-        .map_err(|e| e.to_string())?
-        .read_to_end(&mut out)
-        .map_err(|e| e.to_string())?;
+    r.read_to_end(&mut out).map_err(|e| e.to_string())?;
     Ok(out)
+}
+
+pub fn zstd(src: &[u8]) -> Result<Vec<u8>, String> {
+    drain(ruzstd::decoding::StreamingDecoder::new(src).map_err(|e| e.to_string())?)
 }
 
 pub fn gzip(src: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    flate2::read::MultiGzDecoder::new(src)
-        .read_to_end(&mut out)
-        .map_err(|e| e.to_string())?;
-    Ok(out)
+    drain(flate2::read::MultiGzDecoder::new(src))
 }
 
 pub fn zlib(src: &[u8]) -> Result<Vec<u8>, String> {
-    let mut out = Vec::new();
-    flate2::read::ZlibDecoder::new(src)
-        .read_to_end(&mut out)
-        .map_err(|e| e.to_string())?;
-    Ok(out)
+    drain(flate2::read::ZlibDecoder::new(src))
 }
 
 /// Undo blosc's byte shuffle: input is grouped by byte-position, output by element.

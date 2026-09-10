@@ -12,6 +12,7 @@ the pixels. It also builds native, which is the fastest way to debug the data pa
 | --- | --- |
 | `src/main.rs` | eframe boot (native + wasm) and the wgpu device request |
 | `src/store.rs` | byte sources: HTTP, File System Access API, native fs. One async `get` |
+| `.cargo/config.toml` | `--cfg=web_sys_unstable_apis` for the File System Access bindings |
 | `src/codec.rs` | blosc / zstd / gzip / zlib and the blosc shuffle filters |
 | `src/zarr.rs` | Zarr v2 + v3 array metadata, chunk keys, sharding, chunk → `f32` |
 | `src/ngff.rs` | OME metadata, the document model, and the ROI loader |
@@ -83,8 +84,8 @@ timepoint, channels, and its slot in the renderer (`Resources.docs`, keyed by do
 purged in `update` when an image closes).
 
 * **Overlays** — `Doc::overlay_on` points at a host. `viewport()` records a `Panel` per
-  viewport (rect + the uniform geometry); `draw_over()` replays those with the overlay's
-  own textures. The host's `placed`/`cross`/`mode` are copied into the overlay first, so
+  slice viewport (rect + the slice plane); `draw_over()` replays those with the
+  overlay's own textures. Only slices are recorded, so overlays are 2D/Ortho only. The host's `placed`/`cross`/`mode` are copied into the overlay first, so
   it streams the same region from its own pyramid.
 * **Tiling** — visible non-overlay docs fill the central panel. Column count minimises
   cell aspect distortion; `cols`/`rows` fractions are draggable and reset when the grid

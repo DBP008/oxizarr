@@ -23,6 +23,16 @@ enum Msg {
     Detail(u64, Box<Result<Volume, String>>),
 }
 
+impl Msg {
+    /// The image this message is about. `Open` has none: it is handled before this.
+    fn id(&self) -> u64 {
+        match self {
+            Msg::Sources(id, _) | Msg::Image(id, _) | Msg::Base(id, _) | Msg::Detail(id, _) => *id,
+            Msg::Open(_) => unreachable!(),
+        }
+    }
+}
+
 /// Pan/zoom for one slice view. Centre is in normalised plane coords.
 #[derive(Clone, Copy)]
 struct View {
@@ -54,8 +64,6 @@ struct Panel {
     rect: egui::Rect,
     p0: [f32; 4],
     p1: [f32; 4],
-    cam: [f32; 4],
-    inv_vp: [[f32; 4]; 4],
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -571,8 +579,6 @@ impl Doc {
             rect,
             p0: u.p0,
             p1: u.p1,
-            cam: u.cam,
-            inv_vp: u.inv_vp,
         });
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
@@ -724,8 +730,6 @@ impl Doc {
             u.p0[0] = p.p0[0];
             u.p0[1] = p.p0[1];
             u.p1 = p.p1;
-            u.cam = p.cam;
-            u.inv_vp = p.inv_vp;
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(
                 p.rect,
                 self.callback(i as u64, u),
@@ -908,10 +912,9 @@ pub struct App {
     seen: std::collections::HashSet<String>,
     mode: Mode,
     shooting: bool,
-    /// Column and row fractions of the tile grid, and the shape they were made for.
+    /// Column and row fractions of the tile grid; their lengths are its shape.
     cols: Vec<f32>,
     rows: Vec<f32>,
-    shape: (usize, usize, usize),
     backend: String,
     max_3d: usize,
 }
@@ -950,7 +953,6 @@ impl App {
             shooting: false,
             cols: vec![],
             rows: vec![],
-            shape: (0, 0, 0),
             backend,
             max_3d,
         };
@@ -1000,12 +1002,7 @@ impl App {
                 self.open(s, ctx);
                 continue;
             }
-            let (id, _) = match &m {
-                Msg::Sources(id, _) | Msg::Image(id, _) | Msg::Base(id, _) | Msg::Detail(id, _) => {
-                    (*id, ())
-                }
-                Msg::Open(_) => unreachable!(),
-            };
+            let id = m.id();
             let Some(d) = self.docs.iter_mut().find(|d| d.id == id) else {
                 continue; // the image was closed while loading
             };
@@ -1253,8 +1250,7 @@ impl App {
             })
             .unwrap_or(1);
         let rows = n.div_ceil(cols);
-        if self.shape != (n, cols, rows) {
-            self.shape = (n, cols, rows);
+        if (self.cols.len(), self.rows.len()) != (cols, rows) {
             self.cols = vec![1.0 / cols as f32; cols];
             self.rows = vec![1.0 / rows as f32; rows];
         }
@@ -1330,7 +1326,7 @@ impl App {
 
         // dividers
         let stroke = egui::Stroke::new(1.0_f32, Color32::from_gray(70));
-        for (axis, frac) in [(0usize, xs.clone()), (1, ys.clone())] {
+        for (axis, frac) in [(0usize, xs), (1, ys)] {
             for i in 1..frac.len() - 1 {
                 let p = frac[i];
                 let hitbox = if axis == 0 {
@@ -1580,14 +1576,13 @@ fn range_slider(ui: &mut egui::Ui, id: usize, lo: &mut f32, hi: &mut f32, min: f
     p.text(
         egui::pos2(rect.center().x, rect.bottom() - 1.0),
         egui::Align2::CENTER_BOTTOM,
-        format!("{}  –  {}", fmt(*lo), fmt(*hi)),
+        format!("{}  –  {}", fmt(*lo as f64), fmt(*hi as f64)),
         egui::FontId::proportional(11.5),
         Color32::from_gray(155),
     );
 }
 
-fn fmt(v: f32) -> String {
-    let v = v as f64;
+fn fmt(v: f64) -> String {
     if v != 0.0 && (v.abs() < 0.01 || v.abs() >= 1e5) {
         format!("{v:.2e}")
     } else if v.fract() == 0.0 {
@@ -1661,7 +1656,7 @@ fn scale_bar(ui: &mut egui::Ui, rect: egui::Rect, upp: f32, unit: &str) {
     p.text(
         egui::pos2(x0 + px / 2.0, y - 6.0),
         egui::Align2::CENTER_BOTTOM,
-        format!("{} {unit}", fmt(shown as f32)),
+        format!("{} {unit}", fmt(shown)),
         egui::FontId::proportional(12.0),
         Color32::WHITE,
     );
@@ -1734,8 +1729,8 @@ fn save_png(img: &egui::ColorImage) -> Option<Vec<u8>> {
     let mut enc = png::Encoder::new(&mut out, img.width() as u32, img.height() as u32);
     enc.set_color(png::ColorType::Rgba);
     enc.set_depth(png::BitDepth::Eight);
-    let bytes: Vec<u8> = img.pixels.iter().flat_map(|p| p.to_array()).collect();
-    enc.write_header().ok()?.write_image_data(&bytes).ok()?;
+    let bytes: &[u8] = bytemuck::cast_slice(&img.pixels);
+    enc.write_header().ok()?.write_image_data(bytes).ok()?;
     Some(out)
 }
 

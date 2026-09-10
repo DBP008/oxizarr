@@ -2014,7 +2014,6 @@ dependencies = [
  "futures-util",
  "glam",
  "js-sys",
- "log",
  "lz4_flex",
  "ome_zarr_metadata",
  "png",
