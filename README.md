@@ -60,7 +60,11 @@ Pick per image with **MODE** in the sidebar.
 
 * **2D** — one plane. Use the `z` slider to move through a stack.
 * **Ortho** — XY, XZ and YZ through a shared crosshair.
-* **3D** — a maximum-intensity projection you can orbit.
+* **3D** — a volume you can orbit. **render** picks how a ray turns into a pixel:
+  *max intensity* (the default), *mean*, *composite*, which accumulates colour and
+  opacity front to back (**density** sets how fast a ray is absorbed), or *isosurface*,
+  which stops at the first voxel over **level** and lights it. Both knobs read the
+  channel contrast ranges, so those are what a surface is drawn against.
 
 | | 2D / Ortho | 3D |
 | --- | --- | --- |
@@ -112,7 +116,8 @@ you zoom in.
 ## Limits
 
 * Zarr v2 *filters* (as opposed to compressors) are not implemented.
-* 3D is maximum-intensity only — no alpha compositing or lighting.
+* 3D composite has no lighting; isosurface is nearest-sampled, so a noisy image
+  speckles until `level` or the channel's low end comes up.
 * The coarsest pyramid level has to fit in one GPU 3D texture, which is true of anything
   with a normal pyramid but not of a huge single-level image.
 * WebGPU is used when the browser has it, WebGL2 otherwise; the sidebar reports which.

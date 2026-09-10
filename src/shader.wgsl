@@ -1,4 +1,5 @@
-// One shader for all modes: an axis-aligned slice, or a MIP ray-march.
+// One shader for all modes: an axis-aligned slice, or a ray-march (max, mean or
+// front-to-back composite).
 // Two volumes are bound: `base` covers the whole image at a coarse level, `det`
 // covers the region currently in view at a finer one. Sampling prefers `det`
 // wherever it reaches, so panning and zooming never show a hole.
@@ -15,7 +16,9 @@ struct Uni {
   dmax:   vec4<f32>,  // detail box upper corner
   bmin:   vec4<f32>,  // base box lower corner (the whole image, or the z slab in 2D)
   bmax:   vec4<f32>,  // base box upper corner
-  misc:   vec4<f32>,  // x: overlay opacity, y: 1 when drawn as an overlay
+  misc:   vec4<f32>,  // x: overlay opacity, y: 1 when drawn as an overlay,
+                      // z: ray technique (0 max, 1 mean, 2 composite,
+                      // 3 isosurface), w: density or iso level
   color:  array<vec4<f32>, 16>,  // rgb + on
   win:    array<vec4<f32>, 16>,  // lo, hi (0..1 of stored range), colormap index, _
 };
@@ -137,6 +140,14 @@ fn shade(inten: array<f32, 16>) -> vec4<f32> {
   return vec4<f32>(acc, cov);
 }
 
+// The coverage at a point: what the isosurface's threshold and its gradient both
+// read, so the surface sits exactly where the pixel would have started to show.
+fn field(p: vec3<f32>) -> f32 {
+  var inten: array<f32, 16>;
+  for (var c = 0; c < nc(); c = c + 1) { inten[c] = fetch(p, c); }
+  return shade(inten).a;
+}
+
 // Opaque black for a normal pass, fully transparent for an overlay.
 fn empty() -> vec4<f32> {
   return vec4<f32>(0.0, 0.0, 0.0, 1.0 - u.misc.y);
@@ -176,11 +187,62 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
   if (tf <= max(tn, 0.0)) { return empty(); }
 
   let steps = i32(u.p0.w);
-  let dt = (tf - max(tn, 0.0)) / f32(steps);
+  let t0 = max(tn, 0.0);
+  let dt = (tf - t0) / f32(steps);
+  let tech = i32(u.misc.z);
+
+  // composite shades every sample and blends it front to back, so it has to leave
+  // the loop the other two share: they only reduce intensities and shade once.
+  if (tech == 2) {
+    var acc = vec3<f32>(0.0);
+    var trans = 1.0;
+    for (var i = 0; i < steps; i = i + 1) {
+      let p = o + d * (t0 + (f32(i) + 0.5) * dt);
+      for (var c = 0; c < nc(); c = c + 1) { inten[c] = fetch(p, c); }
+      let s = shade(inten);
+      // Beer-Lambert over the step, so the look does not change with `steps`
+      let a = 1.0 - exp(-s.a * u.misc.w * dt);
+      acc += trans * a * s.rgb;
+      trans *= 1.0 - a;
+      if (trans < 0.003) { break; }
+    }
+    return out(vec4<f32>(acc, 1.0 - trans));
+  }
+
+  // isosurface: stop at the first sample over the threshold and light it with a
+  // headlight off the coverage gradient. No refinement of the crossing point —
+  // at 192 steps the step is under a voxel of the base volume anyway.
+  // ponytail: the field is `textureLoad`, so both the surface and its normals are
+  // nearest-neighbour and a noisy store comes out speckled — raise `level` or the
+  // channel's low end to clean it up. The fix is trilinear sampling, which the
+  // channel-interleaved z layout rules out without a texture per channel.
+  if (tech == 3) {
+    for (var i = 0; i < steps; i = i + 1) {
+      let p = o + d * (t0 + (f32(i) + 0.5) * dt);
+      for (var c = 0; c < nc(); c = c + 1) { inten[c] = fetch(p, c); }
+      let s = shade(inten);
+      if (s.a < u.misc.w) { continue; }
+      let h = 1.0 / max(u.base.xyz, vec3<f32>(1.0));
+      let g = vec3<f32>(
+        field(p + vec3<f32>(h.x, 0.0, 0.0)) - field(p - vec3<f32>(h.x, 0.0, 0.0)),
+        field(p + vec3<f32>(0.0, h.y, 0.0)) - field(p - vec3<f32>(0.0, h.y, 0.0)),
+        field(p + vec3<f32>(0.0, 0.0, h.z)) - field(p - vec3<f32>(0.0, 0.0, h.z)));
+      let n = normalize(select(g, vec3<f32>(0.0, 0.0, 1.0), length(g) < 1e-6));
+      return out(vec4<f32>(s.rgb * (0.25 + 0.75 * abs(dot(n, d))), 1.0));
+    }
+    return empty();
+  }
+
   for (var c = 0; c < nc(); c = c + 1) { inten[c] = 0.0; }
   for (var i = 0; i < steps; i = i + 1) {
-    let p = o + d * (max(tn, 0.0) + (f32(i) + 0.5) * dt);
-    for (var c = 0; c < nc(); c = c + 1) { inten[c] = max(inten[c], fetch(p, c)); }
+    let p = o + d * (t0 + (f32(i) + 0.5) * dt);
+    for (var c = 0; c < nc(); c = c + 1) {
+      let v = fetch(p, c);
+      inten[c] = select(max(inten[c], v), inten[c] + v, tech == 1);
+    }
+  }
+  if (tech == 1) {
+    for (var c = 0; c < nc(); c = c + 1) { inten[c] = inten[c] / f32(steps); }
   }
   return out(shade(inten));
 }

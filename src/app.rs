@@ -14,6 +14,10 @@ pub enum Mode {
     Three,
 }
 
+/// What a 3D ray does with the samples it takes. The index is the shader's, so this
+/// order is the one `fs` switches on.
+const RAYS: [&str; 4] = ["max intensity", "mean", "composite", "isosurface"];
+
 enum Msg {
     Sources(u64, Box<Result<Vec<Source>, String>>),
     Image(u64, Box<Result<Image, String>>),
@@ -112,6 +116,12 @@ struct Doc {
     cam: (f32, f32, f32), // yaw, pitch, distance
     gamma: f32,
     steps: i32,
+    /// Ray-march technique, indexing `RAYS`; the shader reads it from `u.misc.z`.
+    ray: usize,
+    /// Absorption per unit of ray (`composite`) and the surface threshold
+    /// (`isosurface`) — they share `u.misc.w`, since only one is ever live.
+    density: f32,
+    iso: f32,
     /// First uniform slot this image's viewports write to; set when tiling.
     slot_base: u64,
     /// True until the first image loads, when the mode is still up for grabs.
@@ -169,6 +179,9 @@ impl Doc {
             cam: (0.7, 0.4, 2.5),
             gamma: 1.0,
             steps: 192,
+            ray: 0,
+            density: 4.0,
+            iso: 0.35,
             slot_base: 0,
             fresh: true,
             overlay_on: None,
@@ -601,8 +614,8 @@ impl Doc {
         u.misc = [
             self.opacity,
             self.overlay_on.is_some() as u8 as f32,
-            0.0,
-            0.0,
+            self.ray as f32,
+            if self.ray == 3 { self.iso } else { self.density },
         ];
         if let (Some(v), Some(norm)) = (&self.base, &self.norm) {
             for (i, c) in img.channels.iter().enumerate().take(v.nc) {
@@ -808,7 +821,7 @@ impl Doc {
         ui.painter().text(
             rect.left_top() + Vec2::new(8.0, 6.0),
             egui::Align2::LEFT_TOP,
-            "3D MIP — drag to orbit, scroll to zoom",
+            &format!("3D {} — drag to orbit, scroll to zoom", RAYS[self.ray]),
             egui::FontId::monospace(12.0),
             Color32::from_gray(190),
         );
@@ -1049,6 +1062,30 @@ impl Doc {
             ui.add(egui::Slider::new(&mut self.gamma, 0.2..=3.0).logarithmic(true));
         });
         if self.mode == Mode::Three {
+            ui.horizontal(|ui| {
+                ui.label("render");
+                egui::ComboBox::from_id_salt(("ray", self.id))
+                    .selected_text(RAYS[self.ray])
+                    .show_ui(ui, |ui| {
+                        for (i, n) in RAYS.iter().enumerate() {
+                            ui.selectable_value(&mut self.ray, i, *n);
+                        }
+                    });
+            });
+            if self.ray == 2 {
+                ui.horizontal(|ui| {
+                    ui.label("density");
+                    ui.add(egui::Slider::new(&mut self.density, 0.5..=40.0).logarithmic(true))
+                        .on_hover_text("How much each sample absorbs along the ray");
+                });
+            }
+            if self.ray == 3 {
+                ui.horizontal(|ui| {
+                    ui.label("level");
+                    ui.add(egui::Slider::new(&mut self.iso, 0.02..=1.0))
+                        .on_hover_text("The intensity the surface is drawn at, after the contrast range");
+                });
+            }
             ui.horizontal(|ui| {
                 ui.label("steps");
                 ui.add(egui::Slider::new(&mut self.steps, 32..=512));

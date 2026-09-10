@@ -44,6 +44,18 @@ bleeding into each other across the packed z axis.
 overlay opacity and an overlay flag; `shade()` returns colour plus coverage so the
 overlay pass has something to blend with.
 
+**Ray techniques** live in `u.misc.z` (`RAYS` in `app.rs` is the same order): 0 max,
+1 mean, 2 front-to-back composite, 3 isosurface. Max and mean only reduce per-channel intensities
+and shade once at the end, so they share a loop; composite has to `shade()` every
+sample, and blends it with `1 - exp(-cov * density * dt)` — Beer-Lambert over the step,
+so raising `steps` refines the image instead of changing how dense it looks.
+`u.misc.w` is that density, the only knob composite needs and the one it cannot do
+without: what reads as fog on one store is invisible on the next. Isosurface takes the
+first sample whose coverage clears a threshold and lights it with a headlight off the
+central-difference gradient of `field()` — the same coverage, so the surface lands
+exactly where the pixel would have started to show. It reuses `u.misc.w` for that
+threshold, since the two are never live at once.
+
 **Colormaps** are polynomial fits (Matt Zucker's coefficients) evaluated in the shader —
 no LUT texture. Id 6 is `labels`: the stored byte *is* the id, 0 is transparent, and the
 hue is `fract(id * 0.618…)` so neighbouring ids never get neighbouring colours. Layered
@@ -483,5 +495,6 @@ Marked with `ponytail:` in the source where they sit:
   Deliberately not taken. Revisit if a pure-Rust zstd gets fast, or if the deployment
   is ever a known-good origin.
 * `bitunshuffle` is a scalar bit loop, ~2 ms per 256 KB chunk.
-* Zarr v2 filters, blosclz, and alpha-composited 3D are not implemented.
+* Zarr v2 filters and blosclz are not implemented; 3D composite has no lighting, and
+  the isosurface is nearest-sampled (see the `ponytail:` note in `shader.wgsl`).
 * The coarsest pyramid level must fit in one 3D texture.
