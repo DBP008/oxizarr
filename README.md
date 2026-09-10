@@ -10,7 +10,7 @@ needs directly from wherever the data lives, and draws them on the GPU.
 
 ```sh
 cargo install trunk        # once
-trunk serve --release      # then open http://localhost:8080
+trunk serve --release --features libzstd --open     # then open http://localhost:8080
 ```
 
 Paste a store URL into the sidebar and press **Open remote**, or press **Open local

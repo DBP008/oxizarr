@@ -23,6 +23,7 @@ thread_local! {
 /// `reset`, so one decoder per thread is far cheaper than the `StreamingDecoder` per
 /// block that `zstd` creates — a single shard here holds thousands of blocks, and
 /// that allocation was most of the decode time.
+#[cfg_attr(feature = "libzstd", allow(dead_code))]
 pub fn zstd_into(src: &[u8], want: usize, out: &mut Vec<u8>) -> Result<(), String> {
     out.reserve(want);
     if DEC
@@ -48,9 +49,19 @@ pub fn zlib(src: &[u8]) -> Result<Vec<u8>, String> {
 fn unshuffle(src: &[u8], elem: usize) -> Vec<u8> {
     let n = src.len() / elem;
     let mut out = vec![0u8; src.len()];
-    for b in 0..elem {
-        for i in 0..n {
-            out[i * elem + b] = src[b * n + i];
+    // Walk the output in order and gather: `elem` sequential read streams and one
+    // sequential write, which vectorises. Scattering into the output instead (the
+    // obvious transcription of the forward pass) does not, and ran 4x slower.
+    if elem == 2 {
+        let (lo, hi) = src.split_at(n);
+        for ((o, a), b) in out.chunks_exact_mut(2).zip(lo).zip(hi) {
+            (o[0], o[1]) = (*a, *b);
+        }
+    } else {
+        for (i, o) in out[..n * elem].chunks_exact_mut(elem).enumerate() {
+            for (b, d) in o.iter_mut().enumerate() {
+                *d = src[b * n + i];
+            }
         }
     }
     out[n * elem..].copy_from_slice(&src[n * elem..]);
@@ -125,6 +136,11 @@ pub fn blosc(src: &[u8]) -> Result<Vec<u8>, String> {
                     &lz4_flex::block::decompress(raw, neblock).map_err(|e| e.to_string())?,
                 ),
                 3 => block.extend_from_slice(&zlib(raw)?),
+                #[cfg(feature = "libzstd")]
+                4 => block.extend_from_slice(
+                    &zstd::bulk::decompress(raw, neblock).map_err(|e| e.to_string())?,
+                ),
+                #[cfg(not(feature = "libzstd"))]
                 4 => zstd_into(raw, neblock, &mut block)?,
                 c => return Err(format!("blosc: compressor format {c} not supported")),
             }
@@ -150,6 +166,25 @@ mod tests {
     /// A real int8 label chunk: lz4, byte shuffle, five blocks — and block offsets
     /// that are *not* in increasing order, so a block's end can only be found by
     /// walking its length-prefixed streams.
+    /// The byte shuffle is its own inverse only if you get the layout right, and the
+    /// real-data tests all happen to be typesize 1 (where it is a no-op) or bitshuffle.
+    #[test]
+    fn unshuffle_inverts_the_shuffle() {
+        for elem in [2usize, 3, 4, 8] {
+            let src: Vec<u8> = (0..1000u32).map(|i| (i * 37 % 251) as u8).collect();
+            let n = src.len() / elem;
+            // what blosc writes: byte b of every element, consecutively
+            let mut shuf = vec![0u8; src.len()];
+            for b in 0..elem {
+                for i in 0..n {
+                    shuf[b * n + i] = src[i * elem + b];
+                }
+            }
+            shuf[n * elem..].copy_from_slice(&src[n * elem..]); // the ragged tail
+            assert_eq!(super::unshuffle(&shuf, elem), src, "typesize {elem}");
+        }
+    }
+
     #[test]
     fn blosc_lz4_shuffle_unordered_blocks() {
         let raw = include_bytes!("../tests/data/labels_lz4_shuffle.chunk");
@@ -161,3 +196,4 @@ mod tests {
         assert_eq!(v.iter().map(|x| *x as i64).sum::<i64>(), 1_345_390);
     }
 }
+

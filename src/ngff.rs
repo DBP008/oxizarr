@@ -1,7 +1,7 @@
 //! OME-NGFF model: image discovery (plain image / HCS plate / bioformats2raw series),
 //! multiscales + omero metadata, and loading a region of interest into a 3D volume.
 use crate::store::{now_ms, Store};
-use crate::zarr::Array;
+use crate::zarr::{Array, Want};
 use ome_zarr_metadata as meta;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -95,6 +95,10 @@ pub struct Image {
     pub units: Vec<String>,
     pub levels: Vec<Level>,
     pub channels: Vec<Channel>,
+    /// `omero.rdefs`: the timepoint and z plane the curator saved the image at.
+    /// Worth honouring — `idr0044A/4007801` is blank until t≈100 and says t=265.
+    pub start_t: usize,
+    pub start_z: Option<usize>,
 }
 
 impl Image {
@@ -138,6 +142,18 @@ pub struct Roi {
     pub t: usize,
     pub origin: [usize; 3],
     pub size: [usize; 3],
+    /// Load only every `zstep`-th z plane of the box. `origin`/`size` stay the
+    /// physical box either way — the renderer's `bmin`/`bmax` do not change, only how
+    /// densely the texture samples it. See `Doc::desired`.
+    pub zstep: usize,
+}
+
+impl Roi {
+    /// z planes actually loaded: the texture's depth, and what `Uni.base`/`Uni.det`
+    /// carry, where `size[2]` is still the extent of the box in the image.
+    pub fn nz(&self) -> usize {
+        self.size[2].div_ceil(self.zstep.max(1))
+    }
 }
 
 /// Loaded voxels for one ROI. Channels are interleaved along the texture's z axis
@@ -339,6 +355,8 @@ struct Ome {
     /// loosely, so it is read loosely — and kept out of the strict parse below,
     /// where one malformed colour would otherwise cost us the axes as well.
     channels: Vec<Value>,
+    /// Raw `omero.rdefs`, read as loosely as the channels beside it.
+    rdefs: Value,
     /// Paths of the label images under this group's `labels`.
     labels: Vec<String>,
     is_label: bool,
@@ -435,20 +453,23 @@ fn parse_ome(attrs: &Value) -> Ome {
         Some(o) => o,
         None => &mut spec,
     };
-    let channels = inner
+    let omero = inner
         .as_object_mut()
         .and_then(|m| m.remove("omero"))
-        .map(|o| o["channels"].as_array().cloned().unwrap_or_default())
-        .unwrap_or_default();
+        .unwrap_or(Value::Null);
+    let channels = omero["channels"].as_array().cloned().unwrap_or_default();
+    let rdefs = omero["rdefs"].clone();
 
     let Ok(any) = serde_json::from_value::<meta::AnyOmeFields>(spec) else {
         return Ome {
             channels,
+            rdefs,
             ..legacy(attrs)
         };
     };
     let mut o = Ome {
         channels,
+        rdefs,
         ..Default::default()
     };
     // the two versions carry the same fields; only their types differ
@@ -681,6 +702,8 @@ pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
         units,
         levels,
         channels,
+        start_t: ome.rdefs["defaultT"].as_u64().unwrap_or(0) as usize,
+        start_z: ome.rdefs["defaultZ"].as_u64().map(|z| z as usize),
     })
 }
 
@@ -706,7 +729,7 @@ impl Acc {
         vals: &[f32],
         eff: &[usize],
         base: &[usize], // global index of the chunk's origin, per axis
-        want: &[(usize, usize)],
+        want: &[Want],
         ds: &[usize],
         off: &[usize],
         (plane, nc): (usize, usize), // sx * sy, and the channel count
@@ -716,11 +739,12 @@ impl Acc {
         if rank == 0 || vals.is_empty() {
             return;
         }
-        // the chunk's own index range that lies inside the ROI, per axis
+        // the chunk's own index range that lies inside the ROI, per axis, starting
+        // at a *sampled* index so the odometer below can just add `step`
         let (mut lo, mut hi) = (vec![0usize; rank], vec![0usize; rank]);
         for i in 0..rank {
-            lo[i] = want[i].0.saturating_sub(base[i]).min(eff[i]);
-            hi[i] = want[i].1.saturating_sub(base[i]).min(eff[i]);
+            lo[i] = (want[i].from(base[i]) - base[i]).min(eff[i]);
+            hi[i] = want[i].hi.saturating_sub(base[i]).min(eff[i]);
             if lo[i] >= hi[i] {
                 return; // this chunk misses the ROI entirely
             }
@@ -734,7 +758,9 @@ impl Acc {
         loop {
             let (mut d, mut s) = (0usize, 0usize);
             for i in 0..rank {
-                d += (base[i] + idx[i] - off[i]) * ds[i];
+                // a strided axis is `step` source planes per destination plane; the
+                // division is exact because `idx` only ever sits on a sample
+                d += (base[i] + idx[i] - off[i]) / want[i].step * ds[i];
                 s += idx[i] * src[i];
             }
             match self {
@@ -759,7 +785,7 @@ impl Acc {
                     return;
                 }
                 i -= 1;
-                idx[i] += 1;
+                idx[i] += want[i].step;
                 if idx[i] < hi[i] {
                     break;
                 }
@@ -816,7 +842,7 @@ async fn fetch_chunk(
     prefix: &str,
     key: &str,
     ci: &[usize],
-    want: &[(usize, usize)],
+    want: &[Want],
 ) -> Option<Raw> {
     let whole = format!("{prefix}#{key}");
     let full = || cached_get(store, cache, whole.clone(), key, None);
@@ -885,27 +911,35 @@ async fn fetch_chunk(
 
 /// Voxel range each array axis needs for `roi`. Axes we do not display (`t`, and
 /// anything unrecognised) are pinned to one index.
-fn want_of(img: &Image, a: &Array, roi: &Roi, nc: usize) -> Vec<(usize, usize)> {
+fn want_of(img: &Image, a: &Array, roi: &Roi, nc: usize) -> Vec<Want> {
     (0..a.shape.len())
         .map(|i| match img.axes[i].as_str() {
-            "x" => (roi.origin[0], roi.origin[0] + roi.size[0]),
-            "y" => (roi.origin[1], roi.origin[1] + roi.size[1]),
-            "z" => (roi.origin[2], roi.origin[2] + roi.size[2]),
-            "c" => (0, nc),
+            "x" => Want::new(roi.origin[0], roi.origin[0] + roi.size[0]),
+            "y" => Want::new(roi.origin[1], roi.origin[1] + roi.size[1]),
+            "z" => Want {
+                lo: roi.origin[2],
+                hi: roi.origin[2] + roi.size[2],
+                step: roi.zstep.max(1),
+            },
+            "c" => Want::new(0, nc),
             "t" => {
                 let p = roi.t.min(a.shape[i].saturating_sub(1));
-                (p, p + 1)
+                Want::new(p, p + 1)
             }
-            _ => (0, 1),
+            _ => Want::new(0, 1),
         })
         .collect()
 }
 
 /// The chunk grid coordinates covering `want`.
-fn chunk_ids(a: &Array, want: &[(usize, usize)]) -> Vec<Vec<usize>> {
+fn chunk_ids(a: &Array, want: &[Want]) -> Vec<Vec<usize>> {
     let mut ids: Vec<Vec<usize>> = vec![vec![]];
-    for (i, &(lo, hi)) in want.iter().enumerate() {
-        let range: Vec<usize> = (lo / a.chunks[i]..hi.div_ceil(a.chunks[i])).collect();
+    for (i, w) in want.iter().enumerate() {
+        // a strided axis skips whole chunks: with one z plane per inner chunk and a
+        // step of 10, nine chunks in ten hold nothing this load wants
+        let range: Vec<usize> = (w.lo / a.chunks[i]..w.hi.div_ceil(a.chunks[i]))
+            .filter(|c| w.hits(c * a.chunks[i], a.chunks[i]))
+            .collect();
         ids = ids
             .iter()
             .flat_map(|p| range.iter().map(move |r| [p.clone(), vec![*r]].concat()))
@@ -964,6 +998,23 @@ pub async fn prefetch(
 }
 
 /// Reads the chunks covering `roi` and packs them into a u8 volume.
+/// One chunk's bytes, paired back with the chunk id so a buffered stream can be
+/// consumed out of the order it was started in. A named `async fn` on purpose: the
+/// same body written as a closure returning an async block fails to infer its
+/// lifetimes through `buffered`.
+async fn fetch_one<'a>(
+    store: &'a Store,
+    a: &'a Array,
+    cache: &'a Arc<Mutex<Cache>>,
+    ck: &'a str,
+    pre: &'a str,
+    ci: &'a Vec<usize>,
+    want: &'a [Want],
+) -> (&'a Vec<usize>, Option<Raw>) {
+    let key = format!("{pre}/{}", a.key(ci));
+    (ci, fetch_chunk(store, a, cache, ck, &key, ci, want).await)
+}
+
 pub async fn load_roi(
     store: &Store,
     img: &Image,
@@ -979,7 +1030,8 @@ pub async fn load_roi(
     let pre = join(&img.prefix, &lv.path);
     let level_dims = img.dims(roi.level);
     let nc = img.len_of(roi.level, "c").min(MAX_CHANNELS);
-    let (sx, sy, sz) = (roi.size[0], roi.size[1], roi.size[2]);
+    // `sz` is how many z planes are *loaded*: with a step, fewer than the box is deep
+    let (sx, sy, sz) = (roi.size[0], roi.size[1], roi.nz());
     if sx == 0 || sy == 0 || sz == 0 {
         return Err("empty region".into());
     }
@@ -1055,27 +1107,33 @@ pub async fn load_roi(
     let total = chunk_ids.len().max(1);
     let mut done = 0;
     let (t0, mut t_fetch, mut t_decode, mut t_place) = (now_ms(), 0.0, 0.0, 0.0);
-    // 16 requests in flight: a z-stack is hundreds of chunks, and one round trip each
-    // makes remote stores unusable.
-    for batch in chunk_ids.chunks(16) {
-        progress.store((done * 100 / total) as u32, Ordering::Relaxed);
-        done += batch.len();
+    // 32 fetches in flight, consumed one at a time: a z-stack is hundreds of chunks
+    // and one round trip each makes remote stores unusable, but fetching a whole
+    // batch *then* decoding it left the network idle for the decode and the CPU idle
+    // for the fetch. Buffered, they overlap, and the slower of the two is the load.
+    // `t_fetch` is therefore only the wait that decoding did not already cover.
+    use futures_util::StreamExt;
+    let (ck2, pre2, want2) = (&ck, &pre, &want);
+    let futs: Vec<_> = chunk_ids
+        .iter()
+        .map(|ci| fetch_one(store, a, cache, ck2, pre2, ci, want2))
+        .collect();
+    let mut fetching = futures_util::stream::iter(futs).buffered(32);
+    loop {
         let t = now_ms();
-        let (ck, want) = (&ck, &want);
-        let fetched = futures_util::future::join_all(batch.iter().map(|ci| {
-            let key = format!("{pre}/{}", a.key(ci));
-            async move { fetch_chunk(store, a, cache, ck, &key, ci, want).await }
-        }))
-        .await;
+        let Some((ci, got)) = fetching.next().await else {
+            break;
+        };
         t_fetch += now_ms() - t;
-
-        for (ci, got) in batch.iter().zip(fetched) {
+        progress.store((done * 100 / total) as u32, Ordering::Relaxed);
+        done += 1;
+        {
             let Some(raw) = got else {
                 continue; // missing chunk == fill value, which acc already holds
             };
             let t = now_ms();
             let vals = match &raw {
-                Raw::Whole(b) => a.decode(ci, b, want)?,
+                Raw::Whole(b) => a.decode(ci, b, &want)?,
                 Raw::Parts(ps) => {
                     let ps: Vec<(usize, &[u8])> = ps.iter().map(|(s, b)| (*s, &b[..])).collect();
                     a.decode_parts(ci, &ps)?
@@ -1089,7 +1147,7 @@ pub async fn load_roi(
                 &vals,
                 &eff,
                 &base,
-                want,
+                &want,
                 &ds,
                 &off,
                 (sx * sy, nc),
@@ -1165,26 +1223,42 @@ mod tests {
     /// precomputed axis tables. Drive it over a full tczyx grid — pinned t, an
     /// interleaved channel axis, chunks that clip at every edge — and check each
     /// voxel of the ROI against the value the source array holds there.
+    ///
+    /// Run at every z step: a step has to keep its phase across chunk boundaries (the
+    /// z chunk here is 3 deep, so a step of 2 lands on a different offset in each
+    /// chunk it crosses) and the destination index has to be the *sample* number, not
+    /// the plane number.
     #[test]
     fn place_lands_every_voxel_where_the_full_array_has_it() {
+        for zstep in 1..=3 {
+            place_case(zstep);
+        }
+    }
+
+    fn place_case(zstep: usize) {
         let axes = ["t", "c", "z", "y", "x"];
         let shape = [3usize, 2, 5, 7, 11];
         let chunks = [1usize, 2, 3, 4, 5];
         let (rank, nc, t) = (5, 2, 1);
         let origin = [2usize, 1, 1]; // x, y, z
-        let (sx, sy, sz) = (6usize, 5, 3);
+        let (sx, sy, zspan) = (6usize, 5usize, 4usize); // zspan is the box; sz is what is loaded
+        let sz = zspan.div_ceil(zstep);
 
         // the value stored at a global position: its flat index in the whole array
         let at = |g: [usize; 5]| ((((g[0] * 2 + g[1]) * 5 + g[2]) * 7 + g[3]) * 11 + g[4]) as f32;
 
         // the same tables `load_roi` builds
-        let want: Vec<(usize, usize)> = (0..rank)
+        let want: Vec<Want> = (0..rank)
             .map(|i| match axes[i] {
-                "x" => (origin[0], origin[0] + sx),
-                "y" => (origin[1], origin[1] + sy),
-                "z" => (origin[2], origin[2] + sz),
-                "c" => (0, nc),
-                _ => (t, t + 1),
+                "x" => Want::new(origin[0], origin[0] + sx),
+                "y" => Want::new(origin[1], origin[1] + sy),
+                "z" => Want {
+                    lo: origin[2],
+                    hi: origin[2] + zspan,
+                    step: zstep,
+                },
+                "c" => Want::new(0, nc),
+                _ => Want::new(t, t + 1),
             })
             .collect();
         let (ds, off): (Vec<usize>, Vec<usize>) = (0..rank)
@@ -1245,10 +1319,10 @@ mod tests {
             for c in 0..nc {
                 for y in 0..sy {
                     for x in 0..sx {
-                        let w = at([t, c, origin[2] + z, origin[1] + y, origin[0] + x]);
+                        let w = at([t, c, origin[2] + z * zstep, origin[1] + y, origin[0] + x]);
                         let i = ((z * nc + c) * sy + y) * sx + x;
-                        assert_eq!(got[i], w, "z{z} c{c} y{y} x{x}");
-                        assert_eq!(got8[i], w as i64 as u8, "byte z{z} c{c} y{y} x{x}");
+                        assert_eq!(got[i], w, "step {zstep} z{z} c{c} y{y} x{x}");
+                        assert_eq!(got8[i], w as i64 as u8, "byte step {zstep} z{z} c{c} y{y}");
                     }
                 }
             }
@@ -1279,6 +1353,7 @@ mod tests {
             t: 0,
             origin: [0; 3],
             size: d,
+            zstep: 1,
         };
         let cache = Arc::new(Mutex::new(Cache::default()));
         let p = Arc::new(AtomicU32::new(0));
@@ -1297,6 +1372,7 @@ mod tests {
             t: 0,
             origin: [0, 0, 0],
             size: [128, 128, d[2]],
+            zstep: 1,
         };
         let z = pollster::block_on(load_roi(&store, &img, zoom, Some(&cold.range), &cache, &p))
             .unwrap();
@@ -1313,6 +1389,7 @@ mod tests {
             t: 0,
             origin: [0, 0, d[2] / 2],
             size: [d[0], d[1], 1],
+            zstep: 1,
         };
         let pl = pollster::block_on(load_roi(&store, &img, plane, Some(&cold.range), &cache, &p))
             .unwrap();
@@ -1347,6 +1424,7 @@ mod tests {
             t,
             origin,
             size,
+            zstep: 1,
         };
         // one z plane, whole x/y, at two well-separated timepoints
         let a = load(plane(0, [0, 0, 100], [333, 333, 1]), None);
@@ -1382,7 +1460,8 @@ mod tests {
                              {"path": "1", "coordinateTransformations":
                                  [{"type": "scale", "scale": [1.0, 1.0, 1.0]}]}]
             }],
-            "omero": {"channels": [{"label": "Dapi", "color": "0000FF", "active": false,
+            "omero": {"rdefs": {"defaultT": 3, "defaultZ": 7},
+                      "channels": [{"label": "Dapi", "color": "0000FF", "active": false,
                                     "window": {"min": 0, "max": 100, "start": 5, "end": 90}}]}
         }});
         let o = parse_ome(&attrs);
@@ -1399,6 +1478,8 @@ mod tests {
         assert_eq!(o.datasets.len(), 2);
         assert_eq!(o.datasets[0].scale, [1.0, 0.5, 0.5]);
         assert_eq!(o.channels[0]["label"], "Dapi");
+        // rdefs must survive omero being lifted out of the strict parse
+        assert_eq!((o.rdefs["defaultT"].as_u64(), o.rdefs["defaultZ"].as_u64()), (Some(3), Some(7)));
     }
 
     /// Pre-0.4 files have no axes and a version the crate rejects; the minimal reader
@@ -1460,6 +1541,7 @@ mod tests {
             t: 0,
             origin: [0; 3],
             size: [358, 163, 1],
+            zstep: 1,
         };
         let go = |fixed: Option<&[(f32, f32)]>| {
             pollster::block_on(load_roi(&store, &img, roi, fixed, &cache, &p)).unwrap()
@@ -1484,6 +1566,7 @@ mod tests {
             t: 0,
             origin: [0; 3],
             size: [358, 163, 1],
+            zstep: 1,
         };
         let (img, v) = load(full, None);
         assert_eq!(img.axes, ["t", "c", "y", "x"]);
@@ -1505,6 +1588,7 @@ mod tests {
                 t: 0,
                 origin: [0; 3],
                 size: [358, 163, 1],
+                zstep: 1,
             },
             None,
         );
@@ -1513,6 +1597,7 @@ mod tests {
             t: 0,
             origin: [100, 40, 0],
             size: [50, 30, 1],
+            zstep: 1,
         };
         let (_, part) = load(roi, Some(&full.range));
         assert_eq!(part.data.len(), 50 * 30 * 3);
@@ -1525,6 +1610,40 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A strided axis must skip whole chunks — that is where the saving is, not in
+    /// the decode. With one z plane per chunk and a step of 4, three chunks in four
+    /// hold nothing this load wants and must never be fetched.
+    #[test]
+    fn chunk_ids_skips_the_chunks_a_step_jumps_over() {
+        let meta: Value = serde_json::from_str(
+            r#"{"zarr_format":3,"node_type":"array","shape":[16,8],"data_type":"uint8",
+                "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[1,8]}},
+                "chunk_key_encoding":{"name":"default"},"fill_value":0,
+                "codecs":[{"name":"bytes","configuration":{"endian":"little"}}]}"#,
+        )
+        .unwrap();
+        let a = crate::zarr::Array::parse(&meta).unwrap();
+        let ids = |step| {
+            chunk_ids(
+                &a,
+                &[
+                    Want {
+                        lo: 2,
+                        hi: 16,
+                        step,
+                    },
+                    Want::new(0, 8),
+                ],
+            )
+            .iter()
+            .map(|ci| ci[0])
+            .collect::<Vec<_>>()
+        };
+        assert_eq!(ids(1), (2..16).collect::<Vec<_>>());
+        assert_eq!(ids(4), vec![2, 6, 10, 14]); // the phase is the ROI's origin, not 0
+        assert_eq!(ids(20), vec![2]);
     }
 
     /// Eviction must drop the *least recently used* chunk, not everything: a
@@ -1548,3 +1667,4 @@ mod tests {
         assert!(c.get(&format!("k{}", n + 1)).is_some());
     }
 }
+

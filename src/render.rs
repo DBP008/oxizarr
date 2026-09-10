@@ -80,7 +80,7 @@ fn upload(device: &wgpu::Device, queue: &wgpu::Queue, v: &Volume, gen: u64) -> S
     let size = wgpu::Extent3d {
         width: v.roi.size[0] as u32,
         height: v.roi.size[1] as u32,
-        depth_or_array_layers: (v.roi.size[2] * v.nc) as u32,
+        depth_or_array_layers: (v.roi.nz() * v.nc) as u32,
     };
     let tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("volume"),

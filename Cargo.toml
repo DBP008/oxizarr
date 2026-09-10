@@ -16,6 +16,9 @@ futures-util = { version = "0.3", default-features = false, features = ["alloc"]
 ehttp = { version = "0.5", features = ["native-async"] }
 # pure-rust codecs: no C toolchain, so wasm32 just works
 ruzstd = "0.8"
+# opt-in: the C libzstd, ~10x ruzstd on real chunks. Needs a C toolchain (clang +
+# lld for wasm32), which is why it is not the default — see CLAUDE.md "Why not zarrs".
+zstd = { version = "0.13", optional = true }
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "frame"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 
@@ -32,3 +35,6 @@ console_error_panic_hook = "0.1"
 
 [profile.release]
 opt-level = 3
+
+[features]
+libzstd = ["dep:zstd"]

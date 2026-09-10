@@ -62,14 +62,16 @@ eframe defaults to WebGL2 baseline limits, which cap 3D textures at **256** voxe
 
 1. `visible_box()` — the normalised interval each axis needs, unioned over the live
    viewports, padded 10%. In 2D that is one z plane; in Ortho it spans all three axes
-   (which is why Ortho settles on a coarser level); in 3D it is everything.
+   (which is why Ortho settles on a coarser level than 2D); in 3D it is everything.
    **Two axis orders meet here**: `views`, `cross` and `in_plane` are indexed
    `(z, y, x)`; `Roi`, `dims` and `visible_box`'s result are `(x, y, z)`. The
    conversion is `2 - i`. Getting it wrong leaves an axis untouched, so it defaults
    to the full extent and every load takes the whole plane along it.
 2. Level — the coarsest level whose voxel size is still ≤ the screen's units-per-pixel,
    so roughly one texel per pixel.
-3. Snap the box to `Array::grain()` — the **inner** chunk on a sharded array, the
+3. `Doc::zstep` — how coarsely to sample z. See
+   [The pyramid forgets z](#the-pyramid-forgets-z).
+4. Snap the box to `Array::grain()` — the **inner** chunk on a sharded array, the
    chunk otherwise — then coarsen the level until it `fits()`. Snapping to the
    shard rounds every view up to 2048 voxels an axis on the IDR v0.5 stores,
    which is the whole plane, and costs several pyramid levels of detail.
@@ -86,6 +88,48 @@ Opening an image reads one metadata document per pyramid level; they go out toge
 round trips of latency before the first voxel can be asked for. On `idr0066` that is
 620 ms → 280 ms.
 
+### The pyramid forgets z
+
+A level does not have to downsample z, and often does not: `idr0066` is 1937 planes at
+*every* level, so at level 4 a z voxel is 5 µm against 105 µm in plane — twenty times
+finer than anything on screen can show. The budget in `Doc::fits` went on that axis, and
+the only way to get under it was to coarsen x and y, which are the ones you are looking
+at. Ortho on that store was 128×128×1937: a blocky XY slice paid for z detail nobody
+could see.
+
+`Roi::zstep` samples z every *n*-th plane, `n` chosen by `Doc::zstep` as the level's own
+in-plane voxel size over its z spacing — the box becomes roughly isotropic, which is
+what one texel per pixel means when the pixel is square. `origin`/`size` still describe
+the same physical box, so `bmin`/`bmax` are unchanged and the renderer needs to know
+nothing; only `Roi::nz()`, the texture's depth, shrinks.
+
+The cost is that a slice view shows the nearest *sampled* plane, up to half a step away
+— half an in-plane voxel, by construction. **2D is exempt** (`Doc::zstep` returns 1
+there): its whole point is the exact plane, and its box is one chunk deep anyway. Ortho
+and 3D take the trade.
+
+Almost all of the saving is in never fetching or decoding the skipped planes, not in the
+smaller texture. `Want { lo, hi, step }` carries this into `zarr.rs`, and everything
+downstream is one question — `Want::hits(base, len)`, does any sampled index land in
+this chunk? — asked of `chunk_ids`, `wanted_inner` and `unshard` in turn. `Acc::place`
+steps its odometer by `step` and divides to get the destination plane;
+`Array::local_want` has to re-derive the first sampled index in each chunk rather than
+subtract the chunk origin from `lo`, or the phase drifts one chunk to the next.
+
+On `idr0066`, clicking Ortho (headless chromium, WebGL2):
+
+| | before | after |
+| --- | --- | --- |
+| what it loads | L4 `128×128×1937` | **L3 `256×256×1937`, z/10 = 194** |
+| decode | ~2800 ms | **310 ms** |
+| whole load | ~6000 ms | 4044 ms |
+
+Four times the in-plane resolution *and* faster. It is fetch-bound now (3525 ms of the
+4044): 194 shards, each an index read then a span read. Raising the in-flight window
+from 32 to 64 changed nothing (3489 ms) — that is per-request latency to the store, not
+concurrency. Reading whole objects instead, to save the index round trip, is worse
+(4756 ms), so `worth_ranging` is calling it right.
+
 ### The overview is a box, not the whole level
 
 A pyramid level does not have to downsample z, and often does not: `idr0066` keeps all
@@ -93,7 +137,8 @@ A pyramid level does not have to downsample z, and often does not: `idr0066` kee
 inflation — five seconds before anything appears, for a 2D view that shows one plane of
 it. `Doc::base_roi()` therefore loads only the z slab in view when the mode is 2D, one
 `grain()` chunk deep, and the whole level in Ortho and 3D, which genuinely need every
-plane. Scrubbing z inside a chunk costs nothing; crossing one costs a chunk.
+plane — strided, there, by the same `Doc::zstep` rule. Scrubbing z inside a chunk costs
+nothing; crossing one costs a chunk.
 
 Opening `idr0066` this way paints the plane in well under 3 s where it used to show
 nothing at 3 s. The cost is that `Doc::norm` — the locked quantisation range — is now
@@ -111,8 +156,14 @@ a real load starts (`Doc::request` sets it).
 chase itself. It owns *every* base reload too (`Doc::base_due`, 0.2 s): a new z slab, a
 new timepoint, or a mode change all show up as `base_roi()` disagreeing with the ROI on
 the GPU. Playback is exempt: it advances one frame per completed load, so it
-self-throttles. `load_roi` fetches 16 chunks at a time (`futures_util::join_all`) — a
-z-stack is hundreds of chunks and one round trip each is unusable remotely.
+self-throttles. `load_roi` keeps 32 fetches in flight and consumes them one at a time
+(`futures_util::StreamExt::buffered`) — a z-stack is hundreds of chunks and one round
+trip each is unusable remotely. Buffered rather than batched because a `join_all` of 16
+left the network idle while the batch decoded and the CPU idle while the next one
+fetched; overlapped, the load costs the slower of the two. `t_fetch` in the timing line
+is therefore only the wait decoding did not already cover. (The `.map(…).buffered(…)`
+spelling hits rustc's "implementation of `FnOnce` is not general enough"; building the
+futures in a plain iterator first, through the named `fetch_one`, does not.)
 
 `spawn` on wasm is `spawn_local` — a load decodes on the thread that paints. `load_roi`
 calls `store::breathe()` after each chunk, which yields to the browser once every 8 ms,
@@ -177,6 +228,12 @@ cached volume's `range`, since that is what the bytes were quantised against.
 from the first volume of an image (`Doc::norm`) so a timelapse does not auto-level and
 flicker. Label images skip rescaling entirely: `v as i64 as u8` keeps ids as ids.
 
+A volume with **no signal** has no range to lock. `load_roi` gives such a channel the
+placeholder `(0, 1)`, and locking that blows every later timepoint out to full
+intensity — `idr0044A/4007801` is blank until t≈100, so it opened flat saturated
+yellow. `Doc::on_base` only locks a range it actually measured. That store also says
+where to look: `omero.rdefs` (`Image::start_t` / `start_z`) is honoured when opening.
+
 Because the range is locked, every load *after* the first already knows it, and
 `load_roi` packs straight to `u8` (`Acc::U8`). Only the first load needs `Acc::F32` and
 the two extra passes that discover the range. On the streaming path that is a quarter
@@ -206,6 +263,11 @@ Three things follow, and they are why the per-voxel work was worth removing firs
 * **One `ruzstd::FrameDecoder` per thread**, reused (`codec::zstd_into`). It allocates
   its window buffers once instead of per block. Worth ~6%, not more — ruzstd simply
   runs at ~145 MB/s.
+* **`unshuffle` gathers, it does not scatter.** Walking the *output* in order — `elem`
+  sequential read streams, one sequential write — vectorises; the obvious
+  transcription of blosc's forward pass (sequential reads, strided writes) does not,
+  and measured ~2× slower. Only typesize > 1 arrays hit it, which is why no existing
+  test covered it; `codec::unshuffle_inverts_the_shuffle` does now.
 
 Measured against the commit before this work, same `opt-level`, same machine:
 
@@ -214,6 +276,28 @@ Measured against the commit before this work, same `opt-level`, same machine:
 | cold full level 0 | 4010 ms | 2690 ms |
 | warm full level 0 | 3316 ms | 1957 ms |
 | warm zoomed ROI | 2726 ms | **471 ms** |
+
+### libzstd, behind a feature
+
+`--features libzstd` swaps `ruzstd` for the C library in `codec::blosc`. On one
+`idr0066` level-4 shard (10 inner chunks, blosc+zstd, typesize 2), best of five:
+
+| | ruzstd | libzstd |
+| --- | --- | --- |
+| decode per shard | 14.5 ms | **1.5 ms** |
+| output throughput | 90 MB/s | 885 MB/s |
+
+End to end on that level (128×128×1937, 194 shards — what Ortho asks for): cold
+6010 ms → **1776 ms**, warm 2514 ms → **533 ms**. It is not the default because it
+needs a C toolchain: native wants `cc`, and wasm32 wants `clang` + `lld` (the exact
+failure in [Why no zarrs](#why-not-zarrs) is nothing but a missing `clang`). Nothing
+else in the build changes, so it is a one-flag experiment on any machine that has one.
+
+In the browser, on the same store: clicking **Ortho** settles inside 5 s with
+`libzstd` and between 5 and 10 s without, and the settled canvas is pixel-identical.
+Measured by loading both builds in headless chromium, clicking Ortho, and diffing the
+canvas against a 60 s reference — which is the only honest way to time the wasm
+decoder, since native `ruzstd` and native `libzstd` are not the ratio the tab sees.
 
 Note that v0.4 and v0.1 stores behave completely differently: unsharded, thousands of
 small chunks, and **fetch-dominated** (a v0.4 load measured 12.3 s, of which 11.8 s was
@@ -312,6 +396,14 @@ The pure-Rust `blusc 0.0.6` (which zarrs also depends on) panics on real IDR dat
 `internal/mod.rs:642` computes `bstarts[i + 1] - src_offset`, the exact unordered-offset
 bug documented above, and underflows. Revisit if that is fixed upstream.
 
+**That build error was only a missing `clang`.** With `clang` and `lld` installed,
+`zstd-sys` compiles and links for `wasm32-unknown-unknown` and the resulting page runs:
+`--features libzstd` was checked in headless chromium against `idr0066` and came out
+pixel-identical to the pure-Rust build in both 2D and Ortho, for +3.4% wasm size
+(6.57 → 6.79 MB). So the argument against a C dependency is a *toolchain* one — anyone
+building this needs clang, and CI would too — not a "wasm cannot do it" one. Treat the
+`zarrs` verdict above the same way: untested since, and worth re-running.
+
 ## Testing
 
 `cargo test` — no network, all fixtures inline or in `tests/data`:
@@ -319,8 +411,10 @@ bug documented above, and underflows. Revisit if that is fixed upstream.
 | test | pins |
 | --- | --- |
 | `codec::blosc_lz4_shuffle_unordered_blocks` | a real 16 KB IDR chunk with out-of-order block offsets |
+| `codec::unshuffle_inverts_the_shuffle` | the byte shuffle at typesizes 2/3/4/8, ragged tail included |
 | `zarr::blosc_zstd_bitshuffle_roundtrip` | zstd + bitshuffle against zarr-python ground truth |
-| `zarr::sharding_indexed` | a hand-built shard with an empty inner chunk, and a partial read of one inner chunk against the whole-shard decode |
+| `zarr::sharding_indexed` | a hand-built shard with an empty inner chunk, a partial read of one inner chunk against the whole-shard decode, and a strided want reaching only the inner chunks holding a sample |
+| `ngff::chunk_ids_skips_the_chunks_a_step_jumps_over` | a `zstep` skips whole chunks, and its phase is the ROI's origin |
 | `zarr::chunk_larger_than_array` | clipping when the chunk shape exceeds the array |
 | `ngff::parses_v0_5` / `parses_pre_0_4` | both metadata paths |
 | `ngff::bad_omero_does_not_poison_the_parse` | a malformed colour must not cost the axes |
@@ -328,7 +422,7 @@ bug documented above, and underflows. Revisit if that is fixed upstream.
 | `ngff::cached_volume_matches_the_load_it_replaces` | a volume-cache hit equals the load it stands in for, and a different quantisation range does not hit |
 | `ngff::roi_matches_the_full_read` | a streamed tile equals the same window of a full read |
 | `ngff::timepoint_picks_its_own_plane` | *(`#[ignore]`d, network)* `t` on a real tczyx store: two timepoints differ, and a tile matches the full read at that `t` |
-| `ngff::place_lands_every_voxel_where_the_full_array_has_it` | `Acc::place`'s row copies, over a full tczyx grid with a pinned axis and chunks clipping at every edge |
+| `ngff::place_lands_every_voxel_where_the_full_array_has_it` | `Acc::place`'s row copies, over a full tczyx grid with a pinned axis and chunks clipping at every edge — at `zstep` 1, 2 and 3, so a step has to keep its phase across a chunk boundary |
 
 `roi_matches_the_full_read` is the important one — it is what makes streaming safe, and
 it covers both accumulators at once: the full read takes the `f32` path, the tile takes
@@ -378,8 +472,9 @@ Marked with `ponytail:` in the source where they sit:
 
 * Cache eviction sorts every key on overflow instead of keeping an intrusive list.
 * **Decompression is single-threaded and is ~85% of a load.** `ruzstd` runs at about
-  145 MB/s; libzstd would do 5–10× that but needs a C toolchain, which is the whole
-  reason for [Why no zarrs](#why-not-zarrs). The work is embarrassingly parallel per
+  145 MB/s; libzstd does ~10× that, and is now one `--features libzstd` away, but it
+  needs a C toolchain, which is the whole reason for
+  [Why no zarrs](#why-not-zarrs) — measured numbers above. The work is embarrassingly parallel per
   chunk, so the real fix is threads — `wasm-bindgen-rayon` over the chunk loop. That
   costs a nightly toolchain (`-Z build-std`, `+atomics,+bulk-memory,+mutable-globals`)
   and COOP/COEP cross-origin isolation, and under `COEP: require-corp` every remote

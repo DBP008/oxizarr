@@ -162,6 +162,49 @@ fn usizes(v: &Value) -> Option<Vec<usize>> {
     )
 }
 
+/// The voxel range one axis of a load actually needs: `lo..hi`, sampling every
+/// `step`-th index from `lo`.
+///
+/// A step > 1 is how the orthoslicer copes with a pyramid that does not downsample z
+/// (see `Doc::desired`): the box stays the same physical box, it is just sampled
+/// coarsely along that axis. Everything downstream — which chunks to fetch, which
+/// inner chunks of a shard to inflate, which rows land in the volume — is the same
+/// question asked of `hits`, so the step only has to be understood here.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Want {
+    pub lo: usize,
+    pub hi: usize,
+    pub step: usize,
+}
+
+impl Want {
+    pub fn new(lo: usize, hi: usize) -> Self {
+        Self { lo, hi, step: 1 }
+    }
+
+    /// The first sampled index at or after `g`.
+    pub fn from(&self, g: usize) -> usize {
+        if g <= self.lo {
+            self.lo
+        } else {
+            self.lo + (g - self.lo).div_ceil(self.step) * self.step
+        }
+    }
+
+    /// Does any sampled index land in `[base, base + len)`? This is the whole reason
+    /// a step is cheap: a chunk holding no sample is never fetched or decoded.
+    pub fn hits(&self, base: usize, len: usize) -> bool {
+        let a = self.from(base);
+        a < self.hi && a < base + len
+    }
+
+    /// How many samples fall in `[base, base + len)`.
+    pub fn count(&self, base: usize, len: usize) -> usize {
+        let (a, b) = (self.from(base), self.hi.min(base + len));
+        if a >= b { 0 } else { (b - a).div_ceil(self.step) }
+    }
+}
+
 impl Array {
     /// `json` is a v3 `zarr.json` (node_type=array) or a v2 `.zarray`.
     pub fn parse(json: &Value) -> Result<Array, String> {
@@ -280,7 +323,7 @@ impl Array {
         &self,
         ci: &[usize],
         raw: &[u8],
-        want: &[(usize, usize)],
+        want: &[Want],
     ) -> Result<Vec<f32>, String> {
         let eff = self.clipped(ci);
         if eff.is_empty() || eff.contains(&0) {
@@ -361,17 +404,14 @@ impl Array {
     /// `[10,2048,2048]` chunk at every level, so at 64x64 it has 640 slots holding 10
     /// real inner chunks, and its index alone is bigger than its data. Compare the
     /// voxels instead, and leave small objects alone — one request beats two.
-    pub fn worth_ranging(&self, ci: &[usize], want: &[(usize, usize)]) -> bool {
+    pub fn worth_ranging(&self, ci: &[usize], want: &[Want]) -> bool {
         if self.shard.is_none() {
             return false;
         }
         let eff = self.clipped(ci);
         let local = self.local_want(ci, want, &eff);
         let total: usize = eff.iter().product();
-        let wanted: usize = local
-            .iter()
-            .map(|(lo, hi)| hi.saturating_sub(*lo))
-            .product();
+        let wanted: usize = local.iter().map(|w| w.count(0, usize::MAX)).product();
         total * self.dtype.size() > 1 << 20 && wanted * 4 < total
     }
 
@@ -385,12 +425,12 @@ impl Array {
         &self,
         index: &[u8],
         ci: &[usize],
-        want: &[(usize, usize)],
+        want: &[Want],
     ) -> Vec<(usize, u64, u64)> {
         let Some(sh) = &self.shard else { return vec![] };
         let (rank, eff) = (self.chunks.len(), self.clipped(ci));
         let grid = self.grid(sh);
-        let local: Vec<(usize, usize)> = self.local_want(ci, want, &eff);
+        let local = self.local_want(ci, want, &eff);
         let mut out = vec![];
         for s in 0..grid.iter().product::<usize>() {
             let Some(e) = index.get(s * 16..s * 16 + 16) else {
@@ -402,9 +442,7 @@ impl Array {
                 continue; // empty inner chunk: the fill value covers it
             }
             let base = self.sub_base(sh, &grid, s);
-            if (0..rank).any(|i| {
-                base[i] >= eff[i] || base[i] >= local[i].1 || base[i] + sh.inner[i] <= local[i].0
-            }) {
+            if (0..rank).any(|i| base[i] >= eff[i] || !local[i].hits(base[i], sh.inner[i])) {
                 continue;
             }
             out.push((s, off, len));
@@ -413,19 +451,19 @@ impl Array {
     }
 
     /// `want`, in the chunk's own coordinates.
-    fn local_want(
-        &self,
-        ci: &[usize],
-        want: &[(usize, usize)],
-        eff: &[usize],
-    ) -> Vec<(usize, usize)> {
+    fn local_want(&self, ci: &[usize], want: &[Want], eff: &[usize]) -> Vec<Want> {
         (0..eff.len())
             .map(|i| {
+                // the first *sampled* index in this chunk, not just the first one the
+                // ROI covers: subtracting the chunk origin from `lo` would lose the
+                // step's phase, and every chunk after the first would sample the
+                // wrong planes
                 let g = ci[i] * self.chunks[i];
-                (
-                    want[i].0.saturating_sub(g).min(eff[i]),
-                    want[i].1.saturating_sub(g).min(eff[i]),
-                )
+                Want {
+                    lo: (want[i].from(g) - g).min(eff[i]),
+                    hi: want[i].hi.saturating_sub(g).min(eff[i]),
+                    step: want[i].step,
+                }
             })
             .collect()
     }
@@ -453,7 +491,7 @@ impl Array {
         sh: &Shard,
         raw: &[u8],
         eff: &[usize],
-        want: &[(usize, usize)],
+        want: &[Want],
     ) -> Result<Vec<f32>, String> {
         let rank = self.chunks.len();
         let grid = self.grid(sh);
@@ -476,7 +514,7 @@ impl Array {
                 continue; // empty inner chunk: keep the fill value
             }
             let base = self.sub_base(sh, &grid, s);
-            if (0..rank).any(|i| base[i] >= want[i].1 || base[i] + sh.inner[i] <= want[i].0) {
+            if (0..rank).any(|i| !want[i].hits(base[i], sh.inner[i])) {
                 continue; // outside the array, or outside what the caller asked for
             }
             let (a, b) = (off as usize, (off + len) as usize);
@@ -538,8 +576,8 @@ mod tests {
     use super::*;
 
     /// "everything", for the tests that read a chunk whole.
-    fn whole(a: &Array) -> Vec<(usize, usize)> {
-        a.shape.iter().map(|&n| (0, n)).collect()
+    fn whole(a: &Array) -> Vec<Want> {
+        a.shape.iter().map(|&n| Want::new(0, n)).collect()
     }
     const DS: &str = "/home/davide.panzeri/Documents/ome-ngff-holoviews/QEHF1_CC307-1_H9c2_Hoechst_DHAP_A43-5_1-3um_358x163.imzml_deconvolved.ome.zarr/0";
 
@@ -596,9 +634,9 @@ mod tests {
         let (off, len) = a.index_span().unwrap();
         assert_eq!((off, len), (-64, 64));
         let idx = &data[data.len() - len..];
-        let roi = [(2, 4), (0, 2)]; // bottom-left inner chunk only: the empty one
+        let roi = [Want::new(2, 4), Want::new(0, 2)]; // bottom-left inner chunk only: the empty one
         assert!(a.wanted_inner(idx, &[0, 0], &roi).is_empty());
-        let roi = [(0, 2), (2, 4)]; // top-right inner chunk
+        let roi = [Want::new(0, 2), Want::new(2, 4)]; // top-right inner chunk
         let parts = a.wanted_inner(idx, &[0, 0], &roi);
         assert_eq!(parts.len(), 1);
         let got: Vec<(usize, &[u8])> = parts
@@ -608,6 +646,20 @@ mod tests {
         let part = a.decode_parts(&[0, 0], &got).unwrap();
         let full = a.decode(&[0, 0], &data, &roi).unwrap();
         assert_eq!(part, full);
+        // a strided want reaches only the inner chunks holding a sampled index: a step
+        // of 4 asks for row 0 alone, so the bottom half of the shard is never inflated
+        let strided = [
+            Want {
+                lo: 0,
+                hi: 4,
+                step: 4,
+            },
+            Want::new(0, 4),
+        ];
+        assert_eq!(a.wanted_inner(idx, &[0, 0], &strided).len(), 2); // the top row's two
+        let v = a.decode(&[0, 0], &data, &strided).unwrap();
+        assert_eq!(&v[..4], &[1.0, 2.0, 5.0, 6.0]); // the sampled row is real
+        assert!(v[8..].iter().all(|x| *x == 9.0), "unsampled rows stay fill");
         assert_eq!(part[2], 5.0); // the wanted chunk landed
         assert_eq!(part[0], 9.0); // everything else is the fill value
     }

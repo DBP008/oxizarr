@@ -218,6 +218,31 @@ impl Doc {
         });
     }
 
+    /// How coarsely to sample z, for a load at `level`.
+    ///
+    /// A pyramid level does not have to downsample z, and often does not: `idr0066`
+    /// keeps all 1937 planes at every level, so at level 4 a z voxel is 5 µm against
+    /// 105 µm in plane. Loading all of them spends the whole texture budget on an axis
+    /// nothing can resolve, and `fits()` then pays for it by coarsening x and y —
+    /// which are the axes you are actually looking at.
+    ///
+    /// So sample z at the level's own in-plane voxel size: the box is unchanged, it is
+    /// just no longer 20× oversampled along one axis. A slice view picks the nearest
+    /// sampled plane, so the crosshair can land up to half a step away — half an
+    /// in-plane voxel, by construction. 2D is exempt: there the whole point is the
+    /// exact plane, and its box is one chunk deep anyway.
+    fn zstep(&self, level: usize) -> usize {
+        let Some(img) = self.img.as_ref() else { return 1 };
+        if self.mode == Mode::Two {
+            return 1;
+        }
+        let v = img.voxel(level); // (z, y, x)
+        if v[0] <= 0.0 {
+            return 1;
+        }
+        ((v[2].max(v[1]) / v[0]).round() as usize).max(1)
+    }
+
     fn fits(&self, d: [usize; 3], nc: usize) -> bool {
         d[0] <= self.max_3d
             && d[1] <= self.max_3d
@@ -265,6 +290,7 @@ impl Doc {
             t: self.t,
             origin: [0; 3],
             size: dims,
+            zstep: self.zstep(self.base_level),
         };
         if self.mode == Mode::Two && dims[2] > 1 {
             let g = img
@@ -314,9 +340,14 @@ impl Doc {
             self.img = Some(img);
             return;
         }
-        self.t = 0;
+        // omero's saved view, where there is one: some timelapses are blank at t=0
+        self.t = img.start_t.min(img.len_of(0, "t").saturating_sub(1));
         self.views = [View::default(); 3];
         self.cross = [0.5; 3];
+        if let Some(z) = img.start_z {
+            let nz = img.dims(0)[2];
+            self.cross[0] = ((z as f32 + 0.5) / nz as f32).clamp(0.0, 1.0);
+        }
         // Always open in 2D: Ortho needs all three axes at once, so it settles on a
         // much coarser level. Let the user ask for it.
         if self.fresh {
@@ -328,7 +359,14 @@ impl Doc {
     }
 
     fn on_base(&mut self, v: Volume, gen: u64) {
-        if self.norm.is_none() {
+        // An empty volume has no range to lock: `Volume::range` falls back to (0, 1)
+        // for a channel it found no signal in, and locking that blows every later
+        // timepoint out to full intensity. `idr0044A/4007801` opens on t=0, which is
+        // blank; its data starts around t=100.
+        // ponytail: whole-volume, not per-channel — a permanently blank channel
+        // alongside a live one keeps re-levelling. Per-channel needs `norm` to hold
+        // an Option per channel, all the way through `load_roi`'s `fixed`.
+        if self.norm.is_none() && v.data.iter().any(|&b| b != 0) {
             self.norm = Some(v.range.clone());
             if let Some(img) = self.img.as_mut() {
                 for (c, r) in img.channels.iter_mut().zip(&v.range) {
@@ -405,6 +443,7 @@ impl Doc {
         }
         loop {
             let dims = img.dims(level);
+            let zstep = self.zstep(level);
             let cs = img.levels[level].array.grain();
             let cd = |name: &str| img.axis(name).map_or(1, |i| cs[i].max(1));
             let chunk = [cd("x"), cd("y"), cd("z")];
@@ -419,12 +458,15 @@ impl Doc {
                 origin[a] = o;
                 size[a] = (hi.div_ceil(chunk[a]) * chunk[a]).min(dims[a]) - o;
             }
-            if self.fits(size, nc) {
+            // the z step is what the budget is checked against: it is the loaded
+            // depth, not the box's
+            if self.fits([size[0], size[1], size[2].div_ceil(zstep)], nc) {
                 return Some(Roi {
                     level,
                     t: self.t,
                     origin,
                     size,
+                    zstep,
                 });
             }
             if level + 1 >= img.levels.len() {
@@ -502,6 +544,9 @@ impl Doc {
         let step = ["x", "y", "z"].map(|n| img.axis(n).map_or(1, |i| g[i].max(1)));
         let mut next = vec![];
         for a in 0..3 {
+            if a == 2 && roi.zstep > 1 {
+                continue; // a strided box already spans z; nudging it one grain buys nothing
+            }
             for dir in [1i64, -1] {
                 let far = dims[a].saturating_sub(roi.size[a]) as i64;
                 let o = (roi.origin[a] as i64 + dir * step[a] as i64).clamp(0, far) as usize;
@@ -550,7 +595,7 @@ impl Doc {
         let Some(img) = &self.img else { return u };
         if let Some(v) = &self.base {
             let (o, d, l) = (v.roi.origin, v.roi.size, v.level_dims);
-            u.base = [d[0] as f32, d[1] as f32, d[2] as f32, self.gamma];
+            u.base = [d[0] as f32, d[1] as f32, v.roi.nz() as f32, self.gamma];
             for a in 0..3 {
                 u.bmin[a] = o[a] as f32 / l[a] as f32;
                 u.bmax[a] = (o[a] + d[a]) as f32 / l[a] as f32;
@@ -559,7 +604,7 @@ impl Doc {
         }
         if let Some(v) = &self.detail {
             let (o, s, l) = (v.roi.origin, v.roi.size, v.level_dims);
-            u.det = [s[0] as f32, s[1] as f32, s[2] as f32, 1.0];
+            u.det = [s[0] as f32, s[1] as f32, v.roi.nz() as f32, 1.0];
             for a in 0..3 {
                 u.dmin[a] = o[a] as f32 / l[a] as f32;
                 u.dmax[a] = (o[a] + s[a]) as f32 / l[a] as f32;
@@ -878,8 +923,19 @@ impl Doc {
         };
         let show = |r: Roi| {
             format!(
-                "L{} · {}×{}×{} at ({}, {}, {})",
-                r.level, r.size[0], r.size[1], r.size[2], r.origin[0], r.origin[1], r.origin[2]
+                "L{} · {}×{}×{}{} at ({}, {}, {})",
+                r.level,
+                r.size[0],
+                r.size[1],
+                r.size[2],
+                if r.zstep > 1 {
+                    format!(" (z/{} = {})", r.zstep, r.nz())
+                } else {
+                    String::new()
+                },
+                r.origin[0],
+                r.origin[1],
+                r.origin[2]
             )
         };
         let base_roi = self.base.as_ref().map(|v| v.roi);
