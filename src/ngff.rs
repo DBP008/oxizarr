@@ -663,6 +663,8 @@ pub async fn load_roi(
                 }
                 break;
             }
+            // decoding is on the paint thread in the browser; let it paint
+            crate::store::breathe().await;
         }
     }
 

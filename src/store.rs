@@ -96,3 +96,32 @@ pub mod wasm_fs {
         }
     }
 }
+
+/// Hand control back to the browser if we have been decoding for a while.
+///
+/// `spawn` on wasm is `spawn_local`: a ROI load runs on the *same* thread that
+/// paints, so a few hundred chunks of decode freeze pan and zoom solid. Natively
+/// the load is on its own thread and this is a no-op.
+#[cfg(target_arch = "wasm32")]
+pub async fn breathe() {
+    use std::cell::Cell;
+    thread_local!(static LAST: Cell<f64> = const { Cell::new(f64::NEG_INFINITY) });
+    let clock = || {
+        web_sys::window()
+            .and_then(|w| w.performance())
+            .map_or(0.0, |p| p.now())
+    };
+    if clock() - LAST.with(|l| l.get()) < 8.0 {
+        return;
+    }
+    let p = js_sys::Promise::new(&mut |res, _| {
+        if let Some(w) = web_sys::window() {
+            let _ = w.set_timeout_with_callback_and_timeout_and_arguments_0(&res, 0);
+        }
+    });
+    let _ = wasm_bindgen_futures::JsFuture::from(p).await;
+    LAST.with(|l| l.set(clock()));
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub async fn breathe() {}

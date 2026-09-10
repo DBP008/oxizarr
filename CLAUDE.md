@@ -69,6 +69,11 @@ eframe defaults to WebGL2 baseline limits, which cap 3D textures at **256** voxe
 chase itself. `load_roi` fetches 16 chunks at a time (`futures_util::join_all`) — a
 z-stack is hundreds of chunks and one round trip each is unusable remotely.
 
+`spawn` on wasm is `spawn_local` — a load decodes on the thread that paints. `load_roi`
+calls `store::breathe()` after each chunk, which yields to the browser once every 8 ms,
+so pan and zoom stay live while a ROI streams. Native `spawn` is a thread; it is a no-op
+there.
+
 **Cache** is compressed chunks, keyed `"{store}#{path}"` — the store prefix matters,
 several images share one cache and chunk paths collide. 96 MB budget, dropped wholesale
 when exceeded (`ponytail:` marked; an LRU only pays if it thrashes).
