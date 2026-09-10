@@ -63,7 +63,10 @@ eframe defaults to WebGL2 baseline limits, which cap 3D textures at **256** voxe
    (which is why Ortho settles on a coarser level); in 3D it is everything.
 2. Level — the coarsest level whose voxel size is still ≤ the screen's units-per-pixel,
    so roughly one texel per pixel.
-3. Snap the box to chunk boundaries, then coarsen the level until it `fits()`.
+3. Snap the box to `Array::grain()` — the **inner** chunk on a sharded array, the
+   chunk otherwise — then coarsen the level until it `fits()`. Snapping to the
+   shard rounds every view up to 2048 voxels an axis on the IDR v0.5 stores,
+   which is the whole plane, and costs several pyramid levels of detail.
 
 `Doc::stream()` debounces 0.25 s after the target stops changing, so a drag does not
 chase itself. `load_roi` fetches 16 chunks at a time (`futures_util::join_all`) — a

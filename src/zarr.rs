@@ -250,6 +250,17 @@ impl Array {
         }
     }
 
+    /// The granularity a reader should align a region to: the inner chunk when the
+    /// array is sharded, the chunk otherwise. Snapping to the *shard* instead would
+    /// round a zoomed view up to 2048 voxels an axis on the IDR v0.5 stores, which is
+    /// the whole plane.
+    pub fn grain(&self) -> &[usize] {
+        match &self.shard {
+            Some(sh) => &sh.inner,
+            None => &self.chunks,
+        }
+    }
+
     /// Effective size of chunk `ci`: the nominal chunk shape clipped to the array.
     /// Writers may declare chunks far larger than the array itself, so never
     /// materialise the nominal shape.
@@ -430,6 +441,8 @@ mod tests {
         )
         .unwrap();
         let a = Array::parse(&meta).unwrap();
+        // a reader must align to the inner chunk, not the 4x4 shard
+        assert_eq!(a.grain(), [2, 2]);
 
         // inner chunks in C order: (0,0) (0,1) (1,0) (1,1); leave (1,0) empty
         let bodies: [Option<[u8; 4]>; 4] = [

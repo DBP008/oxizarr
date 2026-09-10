@@ -372,7 +372,7 @@ impl Doc {
         }
         loop {
             let dims = img.dims(level);
-            let cs = &img.levels[level].array.chunks;
+            let cs = img.levels[level].array.grain();
             let cd = |name: &str| img.axis(name).map_or(1, |i| cs[i].max(1));
             let chunk = [cd("x"), cd("y"), cd("z")];
             let mut origin = [0usize; 3];
