@@ -479,15 +479,22 @@ pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
         }
     }
 
-    let mut levels = Vec::new();
-    for d in &ome.datasets {
+    // one round trip per level, all at once: opening a six-level pyramid serially is
+    // six round trips of latency before the first voxel can even be asked for
+    let metas = futures_util::future::join_all(ome.datasets.iter().map(|d| {
         let full = join(&prefix, &d.path);
-        let j = match get_json(store, &join(&full, "zarr.json")).await {
-            Some(j) => j,
-            None => get_json(store, &join(&full, ".zarray"))
-                .await
-                .ok_or(format!("array metadata missing for level `{}`", d.path))?,
-        };
+        async move {
+            match get_json(store, &join(&full, "zarr.json")).await {
+                Some(j) => Some(j),
+                None => get_json(store, &join(&full, ".zarray")).await,
+            }
+        }
+    }))
+    .await;
+
+    let mut levels = Vec::new();
+    for (d, j) in ome.datasets.iter().zip(metas) {
+        let j = j.ok_or(format!("array metadata missing for level `{}`", d.path))?;
         let array = Array::parse(&j)?;
         let mut scale = d.scale.clone();
         scale.resize(array.shape.len(), 1.0);

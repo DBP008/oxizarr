@@ -80,6 +80,11 @@ this: `Doc::busy` gives it the progress bar for whichever load is in flight, and
 `desired()` wants, the level's shape with its chunk and shard, and `visible_box`.
 A wrong ROI is obvious there and nowhere else. The sidebar keeps only the status line.
 
+Opening an image reads one metadata document per pyramid level; they go out together
+(`futures_util::join_all` in `load_image`), because six levels read serially is six
+round trips of latency before the first voxel can be asked for. On `idr0066` that is
+620 ms → 280 ms.
+
 ### The overview is a box, not the whole level
 
 A pyramid level does not have to downsample z, and often does not: `idr0066` keeps all
