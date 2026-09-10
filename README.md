@@ -45,15 +45,14 @@ opens and renders.
 ### The top bar
 
 `Setup` shows and hides the sidebar. Next to it is one button per open image — click one
-to show or hide that image's pane. On the right: **sync views**, **scale bar**, and
-**Save screenshot (PNG)**, which downloads exactly what you see.
+to show or hide that image's pane. On the right: **sync views** and **scale bar**.
 
 ### Panes
 
 Whatever is visible fills the window. One image takes all of it; two split it down the
-middle — side by side in a wide window, stacked in a tall one; more go into a grid. Drag
-the divider between panes to give one more room. Click a pane to make it active, and the
-sidebar switches to that image's controls.
+middle — side by side in a wide window, stacked in a tall one; more go into a grid, laid
+out as square as the window allows. Click a pane to make it active, and the sidebar
+switches to that image's controls.
 
 ### Viewing modes
 

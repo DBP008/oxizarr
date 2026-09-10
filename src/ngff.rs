@@ -22,34 +22,26 @@ pub enum Cmap {
     Labels,
 }
 
-/// Name and UI tint per map, indexed by the discriminant. The tint is the map's
-/// midpoint — what tells viridis from plasma at a glance; `Solid` has none.
-const CMAPS: [(&str, Option<[f32; 3]>); 7] = [
-    ("solid", None),
-    ("gray", Some([0.85, 0.85, 0.85])),
-    ("viridis", Some([0.13, 0.57, 0.55])),
-    ("plasma", Some([0.80, 0.28, 0.47])),
-    ("inferno", Some([0.73, 0.21, 0.33])),
-    ("magma", Some([0.72, 0.21, 0.48])),
-    ("labels", Some([0.55, 0.80, 0.45])),
+/// Every map, with its name and UI tint — the picker iterates this, and `name`/`tint`
+/// index it by discriminant, so the order here is the one in the enum. The tint is the
+/// map's midpoint, which is what tells viridis from plasma at a glance; `Solid` has none.
+pub const CMAPS: [(Cmap, &str, Option<[f32; 3]>); 7] = [
+    (Cmap::Solid, "solid", None),
+    (Cmap::Gray, "gray", Some([0.85, 0.85, 0.85])),
+    (Cmap::Viridis, "viridis", Some([0.13, 0.57, 0.55])),
+    (Cmap::Plasma, "plasma", Some([0.80, 0.28, 0.47])),
+    (Cmap::Inferno, "inferno", Some([0.73, 0.21, 0.33])),
+    (Cmap::Magma, "magma", Some([0.72, 0.21, 0.48])),
+    (Cmap::Labels, "labels", Some([0.55, 0.80, 0.45])),
 ];
 
 impl Cmap {
-    pub const ALL: [Cmap; 7] = [
-        Cmap::Solid,
-        Cmap::Gray,
-        Cmap::Viridis,
-        Cmap::Plasma,
-        Cmap::Inferno,
-        Cmap::Magma,
-        Cmap::Labels,
-    ];
     pub fn name(self) -> &'static str {
-        CMAPS[self as usize].0
+        CMAPS[self as usize].1
     }
 
     pub fn tint(self) -> Option<[f32; 3]> {
-        CMAPS[self as usize].1
+        CMAPS[self as usize].2
     }
 }
 
@@ -198,6 +190,11 @@ pub struct Cache {
 /// machine still has the same 4 GB of address space to fragment.
 ///
 /// Native has neither cap, so it just takes the top of the range.
+///
+/// ponytail: the clamp leaves exactly three outcomes — 128/96, 256/192, 512/384 MB —
+/// for ~30 lines and a `deviceMemory` probe. If no 2 GB device is ever measured to OOM
+/// on the baseline, this collapses to a `const` pair and `device_memory_gb` goes with
+/// it (the Dev panel's "GB device" readout is the only other caller).
 fn budgets() -> (usize, usize) {
     static B: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
     *B.get_or_init(|| {

@@ -15,22 +15,10 @@ pub enum Mode {
 }
 
 enum Msg {
-    #[cfg_attr(not(target_arch = "wasm32"), allow(dead_code))]
-    Open(Store),
     Sources(u64, Box<Result<Vec<Source>, String>>),
     Image(u64, Box<Result<Image, String>>),
     Base(u64, Box<Result<Volume, String>>),
     Detail(u64, Box<Result<Volume, String>>),
-}
-
-impl Msg {
-    /// The image this message is about. `Open` has none: it is handled before this.
-    fn id(&self) -> u64 {
-        match self {
-            Msg::Sources(id, _) | Msg::Image(id, _) | Msg::Base(id, _) | Msg::Detail(id, _) => *id,
-            Msg::Open(_) => unreachable!(),
-        }
-    }
 }
 
 /// Pan/zoom for one slice view. Centre is in normalised plane coords.
@@ -514,7 +502,6 @@ impl Doc {
             self.prefetch(want);
             return;
         }
-        let now = ctx.input(|i| i.time);
         // debounce: a drag moves the target every frame, so wait for it to settle
         if self.last_want != Some(want) {
             self.last_want = Some(want);
@@ -1111,6 +1098,8 @@ fn in_plane(axis: usize) -> (usize, usize) {
 pub struct App {
     tx: Sender<Msg>,
     rx: Receiver<Msg>,
+    /// Stores picked from the local-folder dialog, which resolves asynchronously.
+    picked: (Sender<Store>, Receiver<Store>),
     cache: Arc<Mutex<Cache>>,
     docs: Vec<Doc>,
     active: usize,
@@ -1126,10 +1115,6 @@ pub struct App {
     /// "store#path" of everything already open, so labels are not opened twice.
     seen: std::collections::HashSet<String>,
     mode: Mode,
-    shooting: bool,
-    /// Column and row fractions of the tile grid; their lengths are its shape.
-    cols: Vec<f32>,
-    rows: Vec<f32>,
     backend: String,
     max_3d: usize,
 }
@@ -1150,10 +1135,12 @@ impl App {
         cc.egui_ctx.set_theme(egui::Theme::Dark);
         style(&cc.egui_ctx);
         let (tx, rx) = channel();
+        let picked = channel();
         #[allow(unused_mut)]
         let mut app = App {
             tx,
             rx,
+            picked,
             cache: Arc::new(Mutex::new(Cache::default())),
             docs: vec![],
             active: 0,
@@ -1166,9 +1153,6 @@ impl App {
             sync: true,
             seen: Default::default(),
             mode: Mode::Two,
-            shooting: false,
-            cols: vec![],
-            rows: vec![],
             backend,
             max_3d,
         };
@@ -1213,18 +1197,18 @@ impl App {
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
+        while let Ok(s) = self.picked.1.try_recv() {
+            self.open(s, ctx);
+        }
         while let Ok(m) = self.rx.try_recv() {
-            if let Msg::Open(s) = m {
-                self.open(s, ctx);
-                continue;
-            }
-            let id = m.id();
+            let (Msg::Sources(id, _) | Msg::Image(id, _) | Msg::Base(id, _) | Msg::Detail(id, _)) =
+                &m;
+            let id = *id;
             let Some(d) = self.docs.iter_mut().find(|d| d.id == id) else {
                 continue; // the image was closed while loading
             };
             let mut labels: Vec<(Store, String, u64)> = vec![];
             match m {
-                Msg::Open(_) => unreachable!(),
                 Msg::Sources(_, r) => match *r {
                     Ok(list) => {
                         d.sources = list;
@@ -1341,12 +1325,6 @@ impl App {
                     self.active = i;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("Save screenshot (PNG)").clicked() {
-                        self.shooting = true;
-                        ctx.send_viewport_cmd(
-                            egui::ViewportCommand::Screenshot(Default::default()),
-                        );
-                    }
                     ui.checkbox(&mut self.scalebar, "scale bar");
                     ui.checkbox(&mut self.sync, "sync views")
                         .on_hover_text("Pan and zoom images of the same size together");
@@ -1373,7 +1351,7 @@ impl App {
                 let s = local_or_http(&self.url);
                 self.open(s, ctx);
             }
-            open_local_button(ui, &self.tx, ctx);
+            open_local_button(ui, &self.picked.0, ctx);
         });
 
         ui.horizontal(|ui| {
@@ -1466,7 +1444,7 @@ impl App {
         }
     }
 
-    /// Splits `rect` into one cell per visible image, with draggable dividers.
+    /// Splits `rect` into one cell per visible image, on a grid as square as it gets.
     /// Images pinned as overlays are painted on top of their host instead.
     fn tiles(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
         // an overlay whose host is gone goes back to having a pane of its own
@@ -1501,39 +1479,21 @@ impl App {
             })
             .unwrap_or(1);
         let rows = n.div_ceil(cols);
-        if (self.cols.len(), self.rows.len()) != (cols, rows) {
-            self.cols = vec![1.0 / cols as f32; cols];
-            self.rows = vec![1.0 / rows as f32; rows];
-        }
-
-        let edges = |frac: &[f32], lo: f32, span: f32| {
-            let mut e = vec![lo];
-            let mut acc = 0.0;
-            for f in frac {
-                acc += f;
-                e.push(lo + acc * span);
-            }
-            e
-        };
-        let xs = edges(&self.cols, rect.left(), rect.width());
-        let ys = edges(&self.rows, rect.top(), rect.height());
+        let ch = rect.height() / rows as f32;
 
         let mut hit = None;
         let mut slot = 0u64;
         for (k, &di) in vis.iter().enumerate() {
             let (r, c) = (k / cols, k % cols);
             // a short last row spreads its cells over the whole width
-            let last = r == rows - 1 && n - r * cols < cols;
-            let cell = if last {
-                let m = n - r * cols;
-                let w = rect.width() / m as f32;
-                egui::Rect::from_min_max(
-                    egui::pos2(rect.left() + c as f32 * w, ys[r]),
-                    egui::pos2(rect.left() + (c + 1) as f32 * w, ys[r + 1]),
-                )
-            } else {
-                egui::Rect::from_min_max(egui::pos2(xs[c], ys[r]), egui::pos2(xs[c + 1], ys[r + 1]))
-            }
+            let w = rect.width() / (n - r * cols).min(cols) as f32;
+            let cell = egui::Rect::from_min_max(
+                egui::pos2(rect.left() + c as f32 * w, rect.top() + r as f32 * ch),
+                egui::pos2(
+                    rect.left() + (c + 1) as f32 * w,
+                    rect.top() + (r + 1) as f32 * ch,
+                ),
+            )
             .shrink(2.0);
 
             self.docs[di].slot_base = slot;
@@ -1574,54 +1534,6 @@ impl App {
         if let Some(di) = hit {
             self.active = di;
         }
-
-        // dividers
-        let stroke = egui::Stroke::new(1.0_f32, Color32::from_gray(70));
-        for (axis, frac) in [(0usize, xs), (1, ys)] {
-            for i in 1..frac.len() - 1 {
-                let p = frac[i];
-                let hitbox = if axis == 0 {
-                    egui::Rect::from_min_max(
-                        egui::pos2(p - 4.0, rect.top()),
-                        egui::pos2(p + 4.0, rect.bottom()),
-                    )
-                } else {
-                    egui::Rect::from_min_max(
-                        egui::pos2(rect.left(), p - 4.0),
-                        egui::pos2(rect.right(), p + 4.0),
-                    )
-                };
-                let resp = ui.interact(
-                    hitbox,
-                    ui.id().with(("div", axis, i)),
-                    egui::Sense::click_and_drag(),
-                );
-                if resp.hovered() || resp.dragged() {
-                    ui.ctx().set_cursor_icon(if axis == 0 {
-                        egui::CursorIcon::ResizeHorizontal
-                    } else {
-                        egui::CursorIcon::ResizeVertical
-                    });
-                }
-                if resp.dragged() {
-                    let (d, span, f) = if axis == 0 {
-                        (resp.drag_delta().x, rect.width(), &mut self.cols)
-                    } else {
-                        (resp.drag_delta().y, rect.height(), &mut self.rows)
-                    };
-                    let step = d / span.max(1.0);
-                    if f[i - 1] + step > 0.08 && f[i] - step > 0.08 {
-                        f[i - 1] += step;
-                        f[i] -= step;
-                    }
-                }
-                if axis == 0 {
-                    ui.painter().vline(p, rect.y_range(), stroke);
-                } else {
-                    ui.painter().hline(rect.x_range(), p, stroke);
-                }
-            }
-        }
     }
 
     /// Copies pan, zoom and crosshair from `from` to every other image of the same
@@ -1645,35 +1557,11 @@ impl App {
             }
         }
     }
-
-    fn screenshot(&mut self, ctx: &egui::Context) {
-        if !self.shooting {
-            return;
-        }
-        // the frame carrying the screenshot only happens if we ask for it
-        ctx.request_repaint();
-        let shot = ctx.input(|i| {
-            i.events.iter().find_map(|e| match e {
-                egui::Event::Screenshot { image, .. } => Some(image.clone()),
-                _ => None,
-            })
-        });
-        if let Some(image) = shot {
-            self.shooting = false;
-            let msg = save_png(&image)
-                .and_then(deliver)
-                .unwrap_or_else(|| "Screenshot failed.".into());
-            if let Some(d) = self.docs.get_mut(self.active) {
-                d.status = msg;
-            }
-        }
-    }
 }
 
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll(ctx);
-        self.screenshot(ctx);
         self.top_bar(ctx);
         self.dev_panel(ctx);
 
@@ -1762,8 +1650,8 @@ fn channel_ui(ui: &mut egui::Ui, i: usize, c: &mut Channel) {
             .width(78.0)
             .selected_text(c.cmap.name())
             .show_ui(ui, |ui| {
-                for m in Cmap::ALL {
-                    ui.selectable_value(&mut c.cmap, m, m.name());
+                for (m, name, _) in ngff::CMAPS {
+                    ui.selectable_value(&mut c.cmap, m, name);
                 }
             });
         if c.cmap == Cmap::Solid {
@@ -1954,7 +1842,7 @@ fn compat_note(ui: &mut egui::Ui) {
 fn compat_note(_: &mut egui::Ui) {}
 
 #[cfg(target_arch = "wasm32")]
-fn open_local_button(ui: &mut egui::Ui, tx: &Sender<Msg>, ctx: &egui::Context) {
+fn open_local_button(ui: &mut egui::Ui, tx: &Sender<Store>, ctx: &egui::Context) {
     let enabled = crate::store::wasm_fs::supported();
     if ui
         .add_enabled(enabled, egui::Button::new("Open local folder…"))
@@ -1963,49 +1851,13 @@ fn open_local_button(ui: &mut egui::Ui, tx: &Sender<Msg>, ctx: &egui::Context) {
         let (tx, ctx) = (tx.clone(), ctx.clone());
         spawn(async move {
             if let Some(d) = crate::store::wasm_fs::pick().await {
-                let _ = tx.send(Msg::Open(Store::Fs(d)));
+                let _ = tx.send(Store::Fs(d));
                 ctx.request_repaint();
             }
         });
     }
 }
 #[cfg(not(target_arch = "wasm32"))]
-fn open_local_button(ui: &mut egui::Ui, _: &Sender<Msg>, _: &egui::Context) {
+fn open_local_button(ui: &mut egui::Ui, _: &Sender<Store>, _: &egui::Context) {
     ui.label(RichText::new("(native: type a path above)").small());
-}
-
-// ---- screenshot ----------------------------------------------------------
-
-fn save_png(img: &egui::ColorImage) -> Option<Vec<u8>> {
-    let mut out = Vec::new();
-    let mut enc = png::Encoder::new(&mut out, img.width() as u32, img.height() as u32);
-    enc.set_color(png::ColorType::Rgba);
-    enc.set_depth(png::BitDepth::Eight);
-    let bytes: &[u8] = bytemuck::cast_slice(&img.pixels);
-    enc.write_header().ok()?.write_image_data(bytes).ok()?;
-    Some(out)
-}
-
-#[cfg(target_arch = "wasm32")]
-fn deliver(png: Vec<u8>) -> Option<String> {
-    use wasm_bindgen::JsCast;
-    let doc = web_sys::window()?.document()?;
-    let arr = js_sys::Array::of1(&js_sys::Uint8Array::from(&png[..]).into());
-    let opts = web_sys::BlobPropertyBag::new();
-    opts.set_type("image/png");
-    let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&arr, &opts).ok()?;
-    let url = web_sys::Url::create_object_url_with_blob(&blob).ok()?;
-    let a: web_sys::HtmlAnchorElement = doc.create_element("a").ok()?.dyn_into().ok()?;
-    a.set_href(&url);
-    a.set_download("ome-ngff-viewer.png");
-    a.click();
-    let _ = web_sys::Url::revoke_object_url(&url);
-    Some("Screenshot downloaded.".into())
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn deliver(png: Vec<u8>) -> Option<String> {
-    let p = std::env::current_dir().ok()?.join("screenshot.png");
-    std::fs::write(&p, png).ok()?;
-    Some(format!("Screenshot saved to {}", p.display()))
 }

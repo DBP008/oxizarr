@@ -314,8 +314,8 @@ purged in `update` when an image closes).
   overlay's own textures. Only slices are recorded, so overlays are 2D/Ortho only. The host's `placed`/`cross`/`mode` are copied into the overlay first, so
   it streams the same region from its own pyramid.
 * **Tiling** — visible non-overlay docs fill the central panel. Column count minimises
-  cell aspect distortion; `cols`/`rows` fractions are draggable and reset when the grid
-  shape changes.
+  cell aspect distortion; cells are uniform, and a short last row spreads over the
+  full width.
 * **Sync** — `sync_views` copies pan, zoom, crosshair and camera from the active doc to
   every other one with the same level-0 dims, every frame.
 
