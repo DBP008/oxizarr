@@ -654,6 +654,7 @@ impl Doc {
             _ => (e[1], e[2]),
         };
         let (rw, rh) = (rect.width(), rect.height());
+        let ortho = self.mode == Mode::Ortho;
         if resp.hovered() {
             let sc = ui.input(|i| i.smooth_scroll_delta.y);
             if sc != 0.0 {
@@ -667,11 +668,14 @@ impl Doc {
                         (p.y - rect.top()) / rh - 0.5,
                     ];
                     let k = 1.0 - old / new;
-                    let fit = (w / rw).max(h / rh);
+                    let m = e[0].max(e[1]).max(e[2]);
+                    let fit = if self.mode == Mode::Ortho {
+                        (m / rw).max(m / rh)
+                    } else {
+                        (w / rw).max(h / rh)
+                    };
                     let sc0 = [rw * fit / old / w, rh * fit / old / h];
-                    let v = &mut self.views[axis];
-                    v.c[0] += f[0] * sc0[0] * k;
-                    v.c[1] += f[1] * sc0[1] * k;
+                    shift(&mut self.views, ortho, axis, f[0] * sc0[0] * k, f[1] * sc0[1] * k);
                 }
                 // the ortho panels share one zoom: otherwise the streamed region only
                 // shrinks along two axes and stays as expensive as the whole volume
@@ -684,8 +688,16 @@ impl Doc {
                 }
             }
         }
-        // units-per-pixel that fits the plane, then the zoom on top
-        let upp = (w / rw).max(h / rh) / self.views[axis].zoom;
+        // units-per-pixel that fits the plane, then the zoom on top. In Ortho every
+        // panel fits the *whole volume* instead, so all three share one scale and the
+        // crosshair lands on the same screen offset in each of them
+        let fit = if ortho {
+            let m = e[0].max(e[1]).max(e[2]);
+            (m / rw).max(m / rh)
+        } else {
+            (w / rw).max(h / rh)
+        };
+        let upp = fit / self.views[axis].zoom;
         let scale = [rw * upp / w.max(1e-6), rh * upp / h.max(1e-6)];
         let (ha, va) = in_plane(axis);
 
@@ -712,9 +724,13 @@ impl Doc {
         }
         if resp.dragged() && self.drag == Drag::Pan {
             let d = resp.drag_delta();
-            let v = &mut self.views[axis];
-            v.c[0] -= d.x * upp / w.max(1e-6);
-            v.c[1] -= d.y * upp / h.max(1e-6);
+            shift(
+                &mut self.views,
+                ortho,
+                axis,
+                -d.x * upp / w.max(1e-6),
+                -d.y * upp / h.max(1e-6),
+            );
         }
         let v = self.views[axis];
         let off = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
@@ -994,8 +1010,11 @@ impl Doc {
     // ---- the per-image half of the sidebar -------------------------------
 
     fn controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.label(RichText::new(short(&self.title, 34)).strong())
+        ui.add(egui::Label::new(RichText::new(&self.title).strong()).truncate())
             .on_hover_text(&self.title);
+        // sliders sit between a label and their value box: leave room for both,
+        // or the row is wider than the panel and drags the panel wider with it
+        ui.spacing_mut().slider_width = (ui.available_width() - 140.0).max(60.0);
         ui.label(RichText::new(&self.status).small());
         let Some(img) = self.img.clone() else { return };
         ui.separator();
@@ -1007,7 +1026,7 @@ impl Doc {
                 ui.label("image");
                 let old = self.source;
                 egui::ComboBox::from_id_salt(("src", self.id))
-                    .width(160.0)
+                    .width((ui.available_width() - 60.0).max(110.0))
                     .selected_text(self.sources[self.source].label.clone())
                     .show_ui(ui, |ui| {
                         for (i, s) in self.sources.iter().enumerate() {
@@ -1036,6 +1055,7 @@ impl Doc {
             ui.horizontal(|ui| {
                 ui.label("t");
                 let mut t = self.t;
+                ui.spacing_mut().slider_width -= 26.0;
                 if ui.add(egui::Slider::new(&mut t, 0..=nt - 1)).changed() {
                     self.t = t;
                 }
@@ -1121,6 +1141,27 @@ fn short(s: &str, n: usize) -> String {
 
 /// Horizontal and vertical axis of a slice view, as **view indices** (0 z, 1 y, 2 x) —
 /// the order `cross` and `views` use. Reverse them (`2 - i`) for ROI order (x, y, z).
+/// Moves the centre of view `axis` by a normalised in-plane delta. In Ortho the three
+/// panels share axes, so the delta is resolved into world axes and applied to every
+/// panel showing one — otherwise their centres drift apart and only the panel under
+/// the cursor follows what you did.
+fn shift(views: &mut [View; 3], ortho: bool, axis: usize, dh: f32, dv: f32) {
+    if !ortho {
+        views[axis].c[0] += dh;
+        views[axis].c[1] += dv;
+        return;
+    }
+    let (ha, va) = in_plane(axis);
+    let mut dw = [0.0_f32; 3];
+    dw[ha] = dh;
+    dw[va] = dv;
+    for (a, v) in views.iter_mut().enumerate() {
+        let (h, t) = in_plane(a);
+        v.c[0] += dw[h];
+        v.c[1] += dw[t];
+    }
+}
+
 fn in_plane(axis: usize) -> (usize, usize) {
     match axis {
         0 => (2, 1), // XY: x horizontal, y vertical
@@ -1678,9 +1719,10 @@ fn channel_ui(ui: &mut egui::Ui, i: usize, c: &mut Channel) {
         let name = RichText::new(&c.label)
             .color(Color32::from_rgb(lit(t[0]), lit(t[1]), lit(t[2])))
             .strong();
+        let slot = (ui.available_width() - 150.0).max(80.0);
         ui.scope(|ui| {
-            ui.set_min_width(108.0);
-            ui.set_max_width(108.0);
+            ui.set_min_width(slot);
+            ui.set_max_width(slot);
             ui.add(egui::Label::new(name).truncate())
                 .on_hover_text(&c.label);
         });
@@ -1706,7 +1748,7 @@ fn channel_ui(ui: &mut egui::Ui, i: usize, c: &mut Channel) {
 
 /// Two-handle range slider: one track, one widget, `lo` and `hi` clamped in order.
 fn range_slider(ui: &mut egui::Ui, id: usize, lo: &mut f32, hi: &mut f32, min: f32, max: f32) {
-    let w = ui.available_width().min(280.0);
+    let w = ui.available_width();
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 34.0), egui::Sense::click_and_drag());
     let mid = rect.top() + 9.0;
     let track = egui::Rect::from_min_max(
