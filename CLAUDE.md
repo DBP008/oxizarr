@@ -253,7 +253,9 @@ of the memory and two fewer passes over the whole volume.
 
 ### Where a load's time goes
 
-Measure, do not guess: `Volume::timing` is shown under the status line, and
+Measure, do not guess: `load_roi` returns the timing line beside the volume
+(it describes the load, not the voxels, so it is not in `Volume` and not cached),
+`Doc` shows it under the status line, and
 
 ```sh
 cargo test --release loader_stopwatch -- --ignored --nocapture

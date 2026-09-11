@@ -150,7 +150,9 @@ impl Roi {
 
 /// Loaded voxels for one ROI. Channels are interleaved along the texture's z axis
 /// (`layer = z * nc + c`) so the whole thing is a single 3D texture.
-#[derive(Clone)]
+///
+/// Deliberately not `Clone`: `data` runs to hundreds of MB, and everything that
+/// holds a volume — the cache, the renderer, `Doc` — shares one through an `Arc`.
 pub struct Volume {
     pub roi: Roi,
     /// Size of the level this came from, so the ROI can be placed in the full image.
@@ -158,8 +160,6 @@ pub struct Volume {
     pub nc: usize,
     pub data: Vec<u8>,
     pub range: Vec<(f32, f32)>,
-    /// Where the load's time went, for the status line.
-    pub timing: String,
 }
 
 /// Compressed chunks kept around so panning and scrubbing don't refetch, plus the
@@ -1021,7 +1021,9 @@ pub async fn load_roi(
     fixed: Option<&[(f32, f32)]>,
     cache: &Arc<Mutex<Cache>>,
     progress: &Arc<AtomicU32>,
-) -> Result<Volume, String> {
+    // The volume is handed back shared: the caller keeps it in an `Arc` anyway, and
+    // the cache holds the same allocation. `String` is where this load's time went.
+) -> Result<(Arc<Volume>, String), String> {
     let lv = &img.levels[roi.level];
     let (a, rank) = (&lv.array, lv.array.shape.len());
     let pre = join(&img.prefix, &lv.path);
@@ -1038,9 +1040,7 @@ pub async fn load_roi(
     if let Some(v) = cache.lock().unwrap().get_vol(&vk) {
         if fixed.is_none_or(|f| f[..v.range.len().min(f.len())] == v.range[..]) {
             progress.store(100, Ordering::Relaxed);
-            let mut v = (*v).clone();
-            v.timing = format!("cached · {}", v.timing);
-            return Ok(v);
+            return Ok((v, "cached".into()));
         }
     }
 
@@ -1200,16 +1200,15 @@ pub async fn load_roi(
         now_ms() - t,
     );
     progress.store(100, Ordering::Relaxed);
-    let v = Volume {
+    let v = Arc::new(Volume {
         roi,
         level_dims,
         nc,
         data,
         range,
-        timing,
-    };
-    cache.lock().unwrap().put_vol(vk, Arc::new(v.clone()));
-    Ok(v)
+    });
+    cache.lock().unwrap().put_vol(vk, v.clone());
+    Ok((v, timing))
 }
 
 #[cfg(test)]
@@ -1354,14 +1353,15 @@ mod tests {
         };
         let cache = Arc::new(Mutex::new(Cache::default()));
         let p = Arc::new(AtomicU32::new(0));
-        let cold = pollster::block_on(load_roi(&store, &img, roi, None, &cache, &p)).unwrap();
+        let (cold, t_cold) =
+            pollster::block_on(load_roi(&store, &img, roi, None, &cache, &p)).unwrap();
         // the volume cache would answer the warm run outright; this is timing the
         // decode path, so keep only the compressed chunks
         cache.lock().unwrap().clear_vols();
-        println!("cold  (f32 path) {}", cold.timing);
-        let warm =
+        println!("cold  (f32 path) {t_cold}");
+        let (_, t_warm) =
             pollster::block_on(load_roi(&store, &img, roi, Some(&cold.range), &cache, &p)).unwrap();
-        println!("warm  (u8 path)  {}", warm.timing);
+        println!("warm  (u8 path)  {t_warm}");
 
         // what a zoomed-in pan actually asks for: one corner of each shard
         let zoom = Roi {
@@ -1371,9 +1371,10 @@ mod tests {
             size: [128, 128, d[2]],
             zstep: 1,
         };
-        let z = pollster::block_on(load_roi(&store, &img, zoom, Some(&cold.range), &cache, &p))
-            .unwrap();
-        println!("zoom  (u8 path)  {}", z.timing);
+        let (_, t_zoom) =
+            pollster::block_on(load_roi(&store, &img, zoom, Some(&cold.range), &cache, &p))
+                .unwrap();
+        println!("zoom  (u8 path)  {t_zoom}");
 
         // one z plane at level 0, from a cold cache: the 5D browsing case. Where a
         // shard spans z (or t), this is the load that used to pull whole volumes
@@ -1388,9 +1389,10 @@ mod tests {
             size: [d[0], d[1], 1],
             zstep: 1,
         };
-        let pl = pollster::block_on(load_roi(&store, &img, plane, Some(&cold.range), &cache, &p))
-            .unwrap();
-        println!("plane (cold)      {}", pl.timing);
+        let (_, t_plane) =
+            pollster::block_on(load_roi(&store, &img, plane, Some(&cold.range), &cache, &p))
+                .unwrap();
+        println!("plane (cold)      {t_plane}");
     }
 
     /// `t` is pinned by axis *name*, never by position, and it must not leak into the
@@ -1414,7 +1416,9 @@ mod tests {
         let cache = Arc::new(Mutex::new(Cache::default()));
         let p = Arc::new(AtomicU32::new(0));
         let load = |roi, fixed: Option<&[(f32, f32)]>| {
-            pollster::block_on(load_roi(&store, &img, roi, fixed, &cache, &p)).unwrap()
+            pollster::block_on(load_roi(&store, &img, roi, fixed, &cache, &p))
+                .unwrap()
+                .0
         };
         let plane = |t, origin, size| Roi {
             level: 0,
@@ -1516,12 +1520,12 @@ mod tests {
 
     const SAMPLE: &str = "/home/davide.panzeri/Documents/ome-ngff-holoviews/QEHF1_CC307-1_H9c2_Hoechst_DHAP_A43-5_1-3um_358x163.imzml_deconvolved.ome.zarr";
 
-    fn load(roi: Roi, fixed: Option<&[(f32, f32)]>) -> (Image, Volume) {
+    fn load(roi: Roi, fixed: Option<&[(f32, f32)]>) -> (Image, Arc<Volume>) {
         let store = Store::Dir(SAMPLE.into());
         let img = pollster::block_on(load_image(&store, "")).unwrap();
         let cache = Arc::new(Mutex::new(Cache::default()));
         let p = Arc::new(AtomicU32::new(0));
-        let v = pollster::block_on(load_roi(&store, &img, roi, fixed, &cache, &p)).unwrap();
+        let (v, _) = pollster::block_on(load_roi(&store, &img, roi, fixed, &cache, &p)).unwrap();
         (img, v)
     }
 
@@ -1543,16 +1547,19 @@ mod tests {
         let go = |fixed: Option<&[(f32, f32)]>| {
             pollster::block_on(load_roi(&store, &img, roi, fixed, &cache, &p)).unwrap()
         };
-        let a = go(None);
-        let b = go(None);
-        assert!(b.timing.starts_with("cached"), "{}", b.timing);
+        let (a, _) = go(None);
+        let (b, t_b) = go(None);
+        assert_eq!(t_b, "cached");
+        // and it is the *same* allocation, not a copy of it — `Volume::data` runs to
+        // hundreds of MB, so a hit that memcpys is a hit that is not worth having
+        assert!(Arc::ptr_eq(&a, &b));
         assert_eq!(a.data, b.data);
         assert_eq!(a.range, b.range);
 
         // a different quantisation range means different bytes: no hit
         let other: Vec<(f32, f32)> = a.range.iter().map(|r| (r.0, r.1 * 2.0)).collect();
-        let c = go(Some(&other));
-        assert!(!c.timing.starts_with("cached"), "{}", c.timing);
+        let (c, t_c) = go(Some(&other));
+        assert_ne!(t_c, "cached");
         assert_ne!(a.data, c.data);
     }
 

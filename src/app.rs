@@ -21,8 +21,8 @@ const RAYS: [&str; 4] = ["max intensity", "mean", "composite", "isosurface"];
 enum Msg {
     Sources(u64, Box<Result<Vec<Source>, String>>),
     Image(u64, Box<Result<Image, String>>),
-    Base(u64, Box<Result<Volume, String>>),
-    Detail(u64, Box<Result<Volume, String>>),
+    Base(u64, Box<Result<(Arc<Volume>, String), String>>),
+    Detail(u64, Box<Result<(Arc<Volume>, String), String>>),
 }
 
 /// Pan/zoom for one slice view. Centre is in normalised plane coords.
@@ -359,7 +359,7 @@ impl Doc {
         self.load_base(ctx);
     }
 
-    fn on_base(&mut self, v: Volume, gen: u64) {
+    fn on_base(&mut self, v: Arc<Volume>, gen: u64) {
         // An empty volume has no range to lock: `Volume::range` falls back to (0, 1)
         // for a channel it found no signal in, and locking that blows every later
         // timepoint out to full intensity. `idr0044A/4007801` opens on t=0, which is
@@ -382,7 +382,7 @@ impl Doc {
             }
         }
         self.base_gen = gen;
-        self.base = Some(Arc::new(v));
+        self.base = Some(v);
     }
 
     // ---- streaming -------------------------------------------------------
@@ -646,7 +646,7 @@ impl Doc {
             return false;
         }
         let mut touched = resp.clicked() || resp.dragged();
-        let img = self.img.as_ref().unwrap();
+        let Some(img) = self.img.as_ref() else { return false };
         let e = img.extent(0);
         let (w, h) = match axis {
             0 => (e[0], e[1]),
@@ -761,7 +761,7 @@ impl Doc {
             }
         }
         if scalebar {
-            scale_bar(ui, rect, upp, &unit(&self.img.as_ref().unwrap().unit()));
+            scale_bar(ui, rect, upp, &unit(&img.unit()));
         }
         ui.painter().text(
             rect.left_top() + Vec2::new(8.0, 6.0),
@@ -795,7 +795,8 @@ impl Doc {
                 self.cam.2 = (self.cam.2 * (-sc * 0.002).exp()).clamp(0.6, 20.0);
             }
         }
-        let e = self.img.as_ref().unwrap().extent(0);
+        let Some(img) = self.img.as_ref() else { return false };
+        let e = img.extent(0);
         let m = e[0].max(e[1]).max(e[2]).max(1e-6);
         let ext = glam::Vec3::new(e[0] / m, e[1] / m, e[2] / m);
         let (yaw, pitch, dist) = self.cam;
@@ -1273,7 +1274,7 @@ impl App {
                 Msg::Base(_, r) => {
                     d.busy_base = false;
                     match *r {
-                        Ok(v) => {
+                        Ok((v, _)) => {
                             self.gen += 1;
                             d.on_base(v, self.gen);
                         }
@@ -1284,11 +1285,11 @@ impl App {
                     d.busy_detail = false;
                     d.pending = None;
                     match *r {
-                        Ok(v) => {
+                        Ok((v, timing)) => {
                             self.gen += 1;
                             d.detail_gen = self.gen;
-                            d.timing = v.timing.clone();
-                            d.detail = Some(Arc::new(v));
+                            d.timing = timing;
+                            d.detail = Some(v);
                         }
                         Err(e) => d.status = format!("Error: {e}"),
                     }
@@ -1723,8 +1724,8 @@ fn range_slider(ui: &mut egui::Ui, id: usize, lo: &mut f32, hi: &mut f32, min: f
             ui.data_mut(|d| d.insert_temp(key, pick));
         }
     }
-    if (resp.dragged() || resp.clicked()) && resp.interact_pointer_pos().is_some() {
-        let x = resp.interact_pointer_pos().unwrap().x;
+    let held = resp.dragged() || resp.clicked();
+    if let Some(x) = resp.interact_pointer_pos().filter(|_| held).map(|p| p.x) {
         if ui.data(|d| d.get_temp::<u8>(key)).unwrap_or(0) == 0 {
             *lo = val(x).min(*hi);
         } else {
@@ -1816,7 +1817,7 @@ fn scale_bar(ui: &mut egui::Ui, rect: egui::Rect, upp: f32, unit: &str) {
     let nice = [1.0, 2.0, 5.0, 10.0]
         .into_iter()
         .map(|m| m * mag)
-        .min_by(|a, b| (a - raw).abs().partial_cmp(&(b - raw).abs()).unwrap())
+        .min_by(|a, b| (a - raw).abs().total_cmp(&(b - raw).abs()))
         .unwrap();
     let px = (nice / upp as f64) as f32;
     if px < 20.0 || px > rect.width() * 0.8 {
