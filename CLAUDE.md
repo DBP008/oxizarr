@@ -377,9 +377,21 @@ have used" — which is what keeps a disabled button's text dim. **Cost: +479 KB
 (6.55 → 7.03 MB, +7.3%), an unsubsetted `Phosphor-Fill.ttf`. Subset it with `pyftsubset`
 and inline the nine lines of `add_to_fonts` if that ever matters.
 
-The empty state is `App::gallery` — the three stores under [Browser checks](#browser-checks),
-as buttons. Dropped folders (native; the browser only hands out a directory handle
-through the picker) and pasted URLs open through `App::dropped`.
+The bindings are also listed in **Help** (top bar, beside Dev), a window like the Dev
+one. `App::help_panel` holds its own copy of the table — if it and `App::keys` ever
+disagree, `keys` is the one that is right.
+
+The empty state is `App::gallery`: every store in `examples_stores.txt`, as buttons,
+plus **Demo**, which opens all of them at once and cycles 2D / Ortho / 3D across the
+panes (`App::demo`, which has to clear `Doc::fresh` — `on_image` otherwise forces 2D on
+a first load). The file is pulled in with `include_str!`, so the wasm build has it and
+the list lives in one place; the format is a name line, then a URL line. Dropped folders
+(native; the browser only hands out a directory handle through the picker) and pasted
+URLs open through `App::dropped`.
+
+One glyph trap, the same one the plan warns about for emoji: `∓` is **not** in egui's
+bundled monospace font and renders as ▯. Phosphor covers the icons, not the symbols —
+spell out anything like that, or check it in headless chromium.
 
 ## Codec landmines
 

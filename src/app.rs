@@ -1310,25 +1310,18 @@ impl Doc {
     }
 }
 
-/// Three public IDR stores, one per metadata generation, so the front door is not an
-/// empty text box. These are the three a format change is checked against anyway.
-const SAMPLES: [(&str, &str, &str); 3] = [
-    (
-        "idr0062A · labels",
-        "v0.5 · sharded, with a label overlay",
-        "https://livingobjects.ebi.ac.uk/idr/zarr/v0.5/idr0062A/6001240_labels.zarr",
-    ),
-    (
-        "idr0062A",
-        "v0.4 · unsharded, 2 channels",
-        "https://livingobjects.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001247.zarr",
-    ),
-    (
-        "179706",
-        "v0.1 · pre-0.4 metadata, 329 timepoints",
-        "https://livingobjects.ebi.ac.uk/idr/zarr/v0.1/179706.zarr",
-    ),
-];
+/// The catalogue in `examples_stores.txt` — a name line, then a URL line. Embedded
+/// with `include_str!` so the wasm build has it too, and parsed rather than copied
+/// into a const, so the file stays the one place the list lives.
+fn examples() -> Vec<(&'static str, &'static str)> {
+    let mut l = include_str!("../examples_stores.txt")
+        .lines()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    std::iter::from_fn(move || Some((l.next()?, l.next()?)))
+        .filter(|(_, u)| u.starts_with("http"))
+        .collect()
+}
 
 /// Titles come from dataset names and can be very long; keep the UI readable.
 fn short(s: &str, n: usize) -> String {
@@ -1387,6 +1380,7 @@ pub struct App {
     url: String,
     show_side: bool,
     dev: bool,
+    help: bool,
     scalebar: bool,
     /// Pan and zoom move together for images of the same size.
     sync: bool,
@@ -1430,6 +1424,7 @@ impl App {
             url: "https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001240.zarr".into(),
             show_side: true,
             dev: false,
+            help: false,
             scalebar: true,
             sync: true,
             seen: Default::default(),
@@ -1571,6 +1566,54 @@ impl App {
         self.dev = open;
     }
 
+    /// The keyboard vocabulary, in a window like Dev's. Everything here is also in
+    /// `App::keys` — if the two disagree, `keys` is the one that is right.
+    fn help_panel(&mut self, ctx: &egui::Context) {
+        const KEYS: [(&str, &str); 11] = [
+            ("Shift + wheel", "z, one plane at a time"),
+            ("Ctrl / Alt + wheel", "t, one timepoint at a time"),
+            ("↑  .  /  ↓  ,", "z one plane forward / back"),
+            ("→  /  ←", "t one frame forward / back"),
+            ("Space", "play / pause the timelapse"),
+            ("1  2  3", "2D / Ortho / 3D"),
+            ("F", "fit: pan, zoom and camera back to default"),
+            ("Tab", "show or hide the sidebar"),
+            ("wheel", "zoom, around the cursor"),
+            ("drag", "pan — or orbit in 3D, or the crosshair in Ortho"),
+            ("click / double-click", "set the crosshair / fit"),
+        ];
+        let mut open = self.help;
+        egui::Window::new(iconed(ico::KEYBOARD, ACCENT, "  Help"))
+            .open(&mut open)
+            .default_pos([120.0, 90.0])
+            .resizable(false)
+            .show(ctx, |ui| {
+                egui::Grid::new("keys").spacing([18.0, 6.0]).show(ui, |ui| {
+                    for (k, what) in KEYS {
+                        ui.label(RichText::new(k).monospace().color(ACCENT));
+                        ui.label(RichText::new(what).color(Color32::from_gray(190)));
+                        ui.end_row();
+                    }
+                });
+                ui.separator();
+                ui.label(
+                    RichText::new(
+                        "Keys act on the active image — the one with the outline, or \
+                         whichever you last clicked. They are off while a text field \
+                         has focus.",
+                    )
+                    .small()
+                    .color(Color32::from_gray(140)),
+                );
+                ui.label(
+                    RichText::new("Alt-click a channel's eye to solo it.")
+                        .small()
+                        .color(Color32::from_gray(140)),
+                );
+            });
+        self.help = open;
+    }
+
     fn top_bar(&mut self, ctx: &egui::Context) {
         egui::TopBottomPanel::top("bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
@@ -1587,6 +1630,13 @@ impl App {
                     .clicked()
                 {
                     self.dev = !self.dev;
+                }
+                if ui
+                    .selectable_label(self.help, iconed(ico::KEYBOARD, ACCENT, "Help"))
+                    .on_hover_text("Keyboard and mouse shortcuts")
+                    .clicked()
+                {
+                    self.help = !self.help;
                 }
                 ui.separator();
                 let mut activate = None;
@@ -1838,11 +1888,12 @@ impl App {
     /// The empty state: something to click. The app otherwise opens on a black canvas
     /// and a text field, which tells a first-time visitor nothing.
     fn gallery(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
-        let mut open = None;
-        let w = 420.0f32.min(rect.width() - 32.0);
+        let list = examples();
+        let (mut open, mut demo) = (None, false);
+        let w = 460.0f32.min(rect.width() - 32.0);
         let inner = egui::Rect::from_center_size(
             rect.center(),
-            Vec2::new(w, (SAMPLES.len() as f32 * 58.0 + 90.0).min(rect.height())),
+            Vec2::new(w, (list.len() as f32 * 42.0 + 140.0).min(rect.height())),
         );
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
             ui.vertical_centered_justified(|ui| {
@@ -1857,23 +1908,52 @@ impl App {
                         .color(Color32::from_gray(130)),
                 );
                 ui.add_space(10.0);
-                for (name, note, url) in SAMPLES {
+                for (name, url) in &list {
                     let b = ui.add(
                         egui::Button::new(iconed(ico::IMAGE_SQUARE, ACCENT, name))
                             .min_size(Vec2::new(0.0, 34.0)),
                     );
-                    if b.on_hover_text(url).clicked() {
-                        open = Some(url);
+                    if b.on_hover_text(*url).clicked() {
+                        open = Some(*url);
                     }
-                    ui.label(RichText::new(note).small().color(Color32::from_gray(125)));
                     ui.add_space(6.0);
                 }
+                ui.add_space(10.0);
+                demo = ui
+                    .add(
+                        egui::Button::new(iconed(ico::ROCKET_LAUNCH, AMBER, "Demo — open all"))
+                            .min_size(Vec2::new(0.0, 34.0)),
+                    )
+                    .on_hover_text(format!(
+                        "Open all {} at once, tiled, cycling 2D / Ortho / 3D.\n\
+                         They load in parallel — give it a moment.",
+                        list.len()
+                    ))
+                    .clicked();
             });
         });
+        let ctx = ui.ctx().clone();
         if let Some(u) = open {
             self.url = u.to_string();
-            let ctx = ui.ctx().clone();
             self.open(Store::Http(u.to_string()), &ctx);
+        }
+        if demo {
+            self.demo(&ctx);
+        }
+    }
+
+    /// Every example at once, one per pane, each in a different mode — the fastest
+    /// way to see what the viewer does, and the sweep a format change is checked
+    /// against anyway.
+    fn demo(&mut self, ctx: &egui::Context) {
+        const MODES: [Mode; 3] = [Mode::Two, Mode::Ortho, Mode::Three];
+        for (i, (_, url)) in examples().iter().enumerate() {
+            self.open(Store::Http(url.to_string()), ctx);
+            if let Some(d) = self.docs.last_mut() {
+                d.mode = MODES[i % MODES.len()];
+                // `on_image` forces 2D on a first load; this one was asked for
+                d.fresh = false;
+            }
         }
     }
 
@@ -1994,6 +2074,7 @@ impl eframe::App for App {
         self.dropped(ctx);
         self.top_bar(ctx);
         self.dev_panel(ctx);
+        self.help_panel(ctx);
 
         if self.show_side {
             egui::SidePanel::left("side")

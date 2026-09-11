@@ -145,7 +145,9 @@ Highest return per minute in the whole document, and independent of everything a
 * Icons on the Dev panel — it is diagnostics, text is correct.
 * Icons *instead of* the mode words. "2D / Ortho / 3D" are shorter and clearer than any
   pictogram for them.
-* Shortcut rebinding, a help modal, a command palette, keyframe export, a layout manager.
+* Shortcut rebinding, a command palette, keyframe export, a layout manager.
+* ~~A help modal~~ — asked for after the fact, and built: the **Help** window in the
+  top bar. The list had stopped changing by then, which was the condition.
 
 ## Order
 
