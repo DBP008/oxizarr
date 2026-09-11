@@ -220,4 +220,3 @@ mod tests {
         assert!(super::blosc(&memcpyed).is_err());
     }
 }
-

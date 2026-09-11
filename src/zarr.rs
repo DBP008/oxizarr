@@ -201,7 +201,11 @@ impl Want {
     /// How many samples fall in `[base, base + len)`.
     pub fn count(&self, base: usize, len: usize) -> usize {
         let (a, b) = (self.from(base), self.hi.min(base + len));
-        if a >= b { 0 } else { (b - a).div_ceil(self.step) }
+        if a >= b {
+            0
+        } else {
+            (b - a).div_ceil(self.step)
+        }
     }
 }
 
@@ -319,12 +323,7 @@ impl Array {
     /// matters for shards: skipping the inner chunks a ROI never touches is the
     /// difference between inflating a whole 512² shard and inflating one 256² corner
     /// of it, and inflation is most of what a load costs.
-    pub fn decode(
-        &self,
-        ci: &[usize],
-        raw: &[u8],
-        want: &[Want],
-    ) -> Result<Vec<f32>, String> {
+    pub fn decode(&self, ci: &[usize], raw: &[u8], want: &[Want]) -> Result<Vec<f32>, String> {
         let eff = self.clipped(ci);
         if eff.is_empty() || eff.contains(&0) {
             return Ok(vec![]);

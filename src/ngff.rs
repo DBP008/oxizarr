@@ -160,6 +160,10 @@ pub struct Volume {
     pub nc: usize,
     pub data: Vec<u8>,
     pub range: Vec<(f32, f32)>,
+    /// 64-bin intensity histogram per channel, over `range`. Taken from the packed
+    /// bytes — quantisation is linear, so bin `b>>2` is the same histogram the f32
+    /// values would give, and it exists on the u8 path too, which never sees them.
+    pub bins: Vec<[u32; 64]>,
 }
 
 /// Compressed chunks kept around so panning and scrubbing don't refetch, plus the
@@ -281,7 +285,9 @@ impl Cache {
         if let Some((_, old)) = self.vols.insert(key, (self.tick, v)) {
             self.vol_bytes -= old.data.len();
         }
-        evict(&mut self.vols, &mut self.vol_bytes, budgets().1, |v| v.data.len());
+        evict(&mut self.vols, &mut self.vol_bytes, budgets().1, |v| {
+            v.data.len()
+        });
     }
 
     /// Fill against budget for both halves, for the Dev panel.
@@ -866,9 +872,7 @@ async fn fetch_chunk(
     let mut miss: Vec<(usize, u64, u64)> = parts
         .iter()
         .copied()
-        .filter(|(s, ..)| {
-            cache.lock().unwrap().get(&format!("{whole}#{s}")).is_none()
-        })
+        .filter(|(s, ..)| cache.lock().unwrap().get(&format!("{whole}#{s}")).is_none())
         .collect();
     miss.sort_by_key(|p| p.1);
     // (first byte, last byte, the inner chunks it covers)
@@ -1200,12 +1204,23 @@ pub async fn load_roi(
         now_ms() - t,
     );
     progress.store(100, Ordering::Relaxed);
+    // Channels are whole planes, so the plane counter gives the channel.
+    let mut bins = vec![[0u32; 64]; nc];
+    if !is_label {
+        for (p, plane) in data.chunks(sx * sy).enumerate() {
+            let b = &mut bins[p % nc];
+            for x in plane {
+                b[(*x >> 2) as usize] += 1;
+            }
+        }
+    }
     let v = Arc::new(Volume {
         roi,
         level_dims,
         nc,
         data,
         range,
+        bins,
     });
     cache.lock().unwrap().put_vol(vk, v.clone());
     Ok((v, timing))
@@ -1480,7 +1495,10 @@ mod tests {
         assert_eq!(o.datasets[0].scale, [1.0, 0.5, 0.5]);
         assert_eq!(o.channels[0]["label"], "Dapi");
         // rdefs must survive omero being lifted out of the strict parse
-        assert_eq!((o.rdefs["defaultT"].as_u64(), o.rdefs["defaultZ"].as_u64()), (Some(3), Some(7)));
+        assert_eq!(
+            (o.rdefs["defaultT"].as_u64(), o.rdefs["defaultZ"].as_u64()),
+            (Some(3), Some(7))
+        );
     }
 
     /// Pre-0.4 files have no axes and a version the crate rejects; the minimal reader
@@ -1671,4 +1689,3 @@ mod tests {
         assert!(c.get(&format!("k{}", n + 1)).is_some());
     }
 }
-

@@ -333,6 +333,54 @@ purged in `update` when an image closes).
 * **Sync** — `sync_views` copies pan, zoom, crosshair and camera from the active doc to
   every other one with the same level-0 dims, every frame.
 
+## Input and the front of it
+
+**Keyboard** is one `App::keys` block, guarded by `ctx.wants_keyboard_input()` — without
+that guard every binding fires while the URL field has focus. `Tab` is taken with
+`consume_key` rather than read, because it is also egui's focus key: read it and the
+second press parks the focus in the text field and the whole keyboard goes quiet.
+
+| key | action |
+| --- | --- |
+| `Shift`+wheel | z ∓1 on the canvas (the OS may report it as horizontal scroll, so both axes are summed) |
+| `Ctrl`/`Alt`+wheel | t ∓1 |
+| `↑` `.` / `↓` `,` | z ∓1 |
+| `→` `←` | t ∓1 |
+| `Space` | playback |
+| `1` `2` `3` | 2D / Ortho / 3D |
+| `F`, double-click | fit (`Doc::fit`: views and camera back to default) |
+| `Tab` | sidebar |
+
+z and t both go through `Doc::nudge_z` / `nudge_t`, which move level-0 indices; the
+reload is `stream`'s existing `base_due` debounce, so a scrub does not chase itself.
+
+**The canvas carries its own state.** `Doc::busy()` paints a 3 px bar along the tile's
+top edge — a load is seconds long and used to show a black tile unless the Dev panel
+happened to be open. On hover, `Doc::probe` reads the physical position and the channel
+values under the cursor out of `Doc::base`, de-quantised back through `Volume::range`
+(a label keeps the id in the byte). It returns position only when the cursor is outside
+the loaded box, which is the honest answer.
+
+**Histograms** are 64 bins per channel on `Volume`, taken from the *packed* bytes at the
+end of `load_roi` (`bin = b >> 2`). Quantisation is linear, so this is the histogram the
+f32 values would give — and it exists on the `Acc::U8` path too, which never sees them.
+One pass over the volume, ~20 ms against a ~2 s load. `range_slider` paints them behind
+the track with a log height so a long tail still shows, and `percentiles` reads the
+0.1/99.9 points off the same bins for auto-contrast. A single-bin image would give a
+zero-width window, so the window is opened to at least one bin
+(`app::percentiles_ignore_the_tail`).
+
+**Icons** are `egui-phosphor` 0.11 (the release pinned to egui 0.33), Fill variant, one
+`add_to_fonts` in `App::new`. `iconed()` builds a `LayoutJob` so the glyph keeps its own
+colour and the words take `Color32::PLACEHOLDER` — egui's "whatever this widget would
+have used" — which is what keeps a disabled button's text dim. **Cost: +479 KB of wasm**
+(6.55 → 7.03 MB, +7.3%), an unsubsetted `Phosphor-Fill.ttf`. Subset it with `pyftsubset`
+and inline the nine lines of `add_to_fonts` if that ever matters.
+
+The empty state is `App::gallery` — the three stores under [Browser checks](#browser-checks),
+as buttons. Dropped folders (native; the browser only hands out a directory handle
+through the picker) and pasted URLs open through `App::dropped`.
+
 ## Codec landmines
 
 All of these cost real debugging. Do not "simplify" them without reading this.
