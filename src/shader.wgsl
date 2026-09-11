@@ -167,7 +167,7 @@ fn fs(in: VOut) -> @location(0) vec4<f32> {
     var p: vec3<f32>;
     if (a == 0) { p = vec3<f32>(q.x, q.y, s); }
     else if (a == 1) { p = vec3<f32>(q.x, s, q.y); }
-    else { p = vec3<f32>(s, q.x, q.y); }
+    else { p = vec3<f32>(s, q.y, q.x); }  // ZY: z horizontal, y vertical
     if (!inside(p)) { return empty(); }
     for (var c = 0; c < nc(); c = c + 1) { inten[c] = fetch(p, c); }
     return out(shade(inten));

@@ -648,11 +648,10 @@ impl Doc {
         let mut touched = resp.clicked() || resp.dragged();
         let Some(img) = self.img.as_ref() else { return false };
         let e = img.extent(0);
-        let (w, h) = match axis {
-            0 => (e[0], e[1]),
-            1 => (e[0], e[2]),
-            _ => (e[1], e[2]),
-        };
+        let (ha, va) = in_plane(axis);
+        // `in_plane` is in view order (z, y, x); `extent` is (x, y, z) — reverse it, so
+        // the panel's aspect can never disagree with the axes it actually shows
+        let (w, h) = (e[2 - ha], e[2 - va]);
         let (rw, rh) = (rect.width(), rect.height());
         let ortho = self.mode == Mode::Ortho;
         if resp.hovered() {
@@ -699,7 +698,6 @@ impl Doc {
         };
         let upp = fit / self.views[axis].zoom;
         let scale = [rw * upp / w.max(1e-6), rh * upp / h.max(1e-6)];
-        let (ha, va) = in_plane(axis);
 
         let plane = |p: egui::Pos2, off: [f32; 2]| {
             [
@@ -784,7 +782,7 @@ impl Doc {
             egui::Align2::LEFT_TOP,
             format!(
                 "{}  ×{:.1}",
-                ["XY", "XZ", "YZ"][axis],
+                ["XY", "XZ", "ZY"][axis],
                 self.views[axis].zoom
             ),
             egui::FontId::monospace(12.0),
@@ -1165,8 +1163,8 @@ fn shift(views: &mut [View; 3], ortho: bool, axis: usize, dh: f32, dv: f32) {
 fn in_plane(axis: usize) -> (usize, usize) {
     match axis {
         0 => (2, 1), // XY: x horizontal, y vertical
-        1 => (2, 0), // XZ
-        _ => (1, 0), // YZ
+        1 => (2, 0), // XZ: x horizontal, z vertical — under XY, sharing its x
+        _ => (0, 1), // ZY: z horizontal, y vertical — beside XY, sharing its y
     }
 }
 
