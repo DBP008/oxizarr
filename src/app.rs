@@ -1569,7 +1569,7 @@ impl App {
     /// The keyboard vocabulary, in a window like Dev's. Everything here is also in
     /// `App::keys` — if the two disagree, `keys` is the one that is right.
     fn help_panel(&mut self, ctx: &egui::Context) {
-        const KEYS: [(&str, &str); 11] = [
+        const KEYS: [(&str, &str); 12] = [
             ("Shift + wheel", "z, one plane at a time"),
             ("Ctrl / Alt + wheel", "t, one timepoint at a time"),
             ("↑  .  /  ↓  ,", "z one plane forward / back"),
@@ -1581,6 +1581,7 @@ impl App {
             ("wheel", "zoom, around the cursor"),
             ("drag", "pan — or orbit in 3D, or the crosshair in Ortho"),
             ("click / double-click", "set the crosshair / fit"),
+            ("Ctrl + V", "open the store URL on the clipboard"),
         ];
         let mut open = self.help;
         egui::Window::new(iconed(ico::KEYBOARD, ACCENT, "  Help"))
@@ -1903,7 +1904,7 @@ impl App {
                     "  Open a sample dataset",
                 )));
                 ui.label(
-                    RichText::new("…or paste a store URL in Setup, or drop a folder here")
+                    RichText::new("…or press Ctrl+V with a store URL, or drop a folder here")
                         .small()
                         .color(Color32::from_gray(130)),
                 );
@@ -1976,9 +1977,15 @@ impl App {
                 self.open(local_or_http(&n), ctx);
             }
         }
+        // A paste anywhere but a text field opens the store it names, so the launch
+        // screen needs no aiming. eframe only delivers the event while the canvas
+        // itself has focus, which on the web means after one click on the page.
         if let Some(t) = pasted {
             let t = t.trim();
-            if t.starts_with("http") && !ctx.wants_keyboard_input() {
+            // a local path is a store natively; the web clipboard only ever carries
+            // text, and a folder there needs the picker
+            let path = cfg!(not(target_arch = "wasm32")) && t.starts_with(['/', '.', '~']);
+            if (t.starts_with("http") || path) && !t.contains('\n') && !ctx.wants_keyboard_input() {
                 self.url = t.to_string();
                 self.open(local_or_http(t), ctx);
             }

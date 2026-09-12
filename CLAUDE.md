@@ -387,7 +387,11 @@ panes (`App::demo`, which has to clear `Doc::fresh` — `on_image` otherwise for
 a first load). The file is pulled in with `include_str!`, so the wasm build has it and
 the list lives in one place; the format is a name line, then a URL line. Dropped folders
 (native; the browser only hands out a directory handle through the picker) and pasted
-URLs open through `App::dropped`.
+URLs open through `App::dropped` — a paste anywhere but a text field, so the launch
+screen needs no aiming. eframe only delivers `Event::Paste` while the canvas itself has
+focus (`install_copy_cut_paste` returns early otherwise), which on the web means after
+one click on the page. A pasted *path* opens natively; the web clipboard only ever
+carries text, and a folder there still needs the picker.
 
 One glyph trap, the same one the plan warns about for emoji: `∓` is **not** in egui's
 bundled monospace font and renders as ▯. Phosphor covers the icons, not the symbols —
