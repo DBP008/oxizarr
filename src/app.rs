@@ -1619,21 +1619,27 @@ impl App {
         egui::TopBottomPanel::top("bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 if ui
-                    .selectable_label(self.show_side, iconed(ico::SLIDERS, ACCENT, "Setup"))
+                    .selectable_label(
+                        self.show_side,
+                        iconed(ico::SLIDERS, on(self.show_side, ACCENT), "Setup"),
+                    )
                     .on_hover_text("Open a dataset, pick the view mode")
                     .clicked()
                 {
                     self.show_side = !self.show_side;
                 }
                 if ui
-                    .selectable_label(self.dev, iconed(ico::BUG, AMBER, "Dev"))
+                    .selectable_label(self.dev, iconed(ico::BUG, on(self.dev, AMBER), "Dev"))
                     .on_hover_text("Streaming and ROI diagnostics")
                     .clicked()
                 {
                     self.dev = !self.dev;
                 }
                 if ui
-                    .selectable_label(self.help, iconed(ico::KEYBOARD, ACCENT, "Help"))
+                    .selectable_label(
+                        self.help,
+                        iconed(ico::KEYBOARD, on(self.help, ACCENT), "Help"),
+                    )
                     .on_hover_text("Keyboard and mouse shortcuts")
                     .clicked()
                 {
@@ -1708,9 +1714,13 @@ impl App {
             });
             let mut m = target.map_or(self.mode, |i| self.docs[i].mode);
             let before = m;
-            ui.selectable_value(&mut m, Mode::Two, iconed(ico::SQUARES_FOUR, ACCENT, "2D"));
-            ui.selectable_value(&mut m, Mode::Ortho, iconed(ico::CROSSHAIR, GREEN, "Ortho"));
-            ui.selectable_value(&mut m, Mode::Three, iconed(ico::CUBE, VIOLET, "3D"));
+            for (v, g, c, t) in [
+                (Mode::Two, ico::SQUARES_FOUR, ACCENT, "2D"),
+                (Mode::Ortho, ico::CROSSHAIR, GREEN, "Ortho"),
+                (Mode::Three, ico::CUBE, VIOLET, "3D"),
+            ] {
+                ui.selectable_value(&mut m, v, iconed(g, on(before == v, c), t));
+            }
             if m != before {
                 self.set_mode(m); // also the default for the next image opened
             }
@@ -2177,6 +2187,10 @@ const AMBER: Color32 = Color32::from_rgb(226, 170, 84);
 const GREEN: Color32 = Color32::from_rgb(118, 196, 138);
 const VIOLET: Color32 = Color32::from_rgb(174, 142, 226);
 const RED: Color32 = Color32::from_rgb(222, 112, 112);
+
+/// A selected label is filled with the accent; its glyph takes the text colour there.
+#[rustfmt::skip]
+fn on(selected: bool, c: Color32) -> Color32 { if selected { Color32::PLACEHOLDER } else { c } }
 
 /// A filled icon in its own colour, then the label in the widget's. `PLACEHOLDER` is
 /// egui's "use whatever colour this widget would have used", so the words still dim
