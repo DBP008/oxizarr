@@ -225,8 +225,8 @@ let a speculative neighbour take the chunks on screen with it. Compressed bytes,
 store prefix matters, several images share one cache and chunk paths collide — plus
 `#i` for a shard's index and `#{n}` for its nth inner chunk.
 And finished volumes, keyed `"{store}#{level path}#{roi:?}"`. The budgets are
-fixed, `CHUNK_BUDGET` 256 MB and `VOL_BUDGET` 192 MB, on every target: the browser's
-real ceiling is not the machine — wasm32 caps a tab at a 4 GB
+fixed at the upper limits, `CHUNK_BUDGET` 512 MB and `VOL_BUDGET` 384 MB, on every
+target. Mind the browser's real ceiling, which is not the machine — wasm32 caps a tab at a 4 GB
 address space however much RAM there is, `memory.grow` never returns any, and one open
 image already wants ~250 MB resident with a ~200 MB `Acc::F32` spike on its first load.
 The chunk half

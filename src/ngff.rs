@@ -182,12 +182,13 @@ pub struct Cache {
     tick: u64,
 }
 
-/// Cache budgets, in bytes. The browser is the tight target: wasm32 has a 4 GB address
-/// space however much RAM the machine has, `memory.grow` never gives any back, and one
-/// open image already wants ~250 MB resident with a ~200 MB spike (`Acc::F32`) during
-/// its first load.
-const CHUNK_BUDGET: usize = 256 << 20;
-const VOL_BUDGET: usize = 192 << 20;
+/// Cache budgets, in bytes: the top of the range the old `deviceMemory` scaling allowed,
+/// on every target. The browser is the tight one — wasm32 has a 4 GB address space
+/// however much RAM the machine has, `memory.grow` never gives any back, and one open
+/// image already wants ~250 MB resident with a ~200 MB spike (`Acc::F32`) during its
+/// first load.
+const CHUNK_BUDGET: usize = 512 << 20;
+const VOL_BUDGET: usize = 384 << 20;
 
 /// One half of the cache: `(last touch, value, size in bytes)` per key.
 struct Lru<V> {
