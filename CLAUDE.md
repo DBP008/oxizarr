@@ -92,7 +92,7 @@ The **Dev** panel (top bar, next to Setup; off by default) is the window onto al
 this: `Doc::busy` gives it the progress bar for whichever load is in flight, and
 `Doc::dev_lines` the last load's timing, the ROI on the GPU against the one
 `desired()` wants, the level's shape with its chunk and shard, `visible_box`, and the cache's fill against
-its budget with the `deviceMemory` that sized it (`Cache::dev_line`).
+its budget (`Cache::dev_line`).
 A wrong ROI is obvious there and nowhere else. The sidebar keeps only the status line.
 
 Opening an image reads one metadata document per pyramid level; they go out together
@@ -123,7 +123,8 @@ and 3D take the trade.
 Almost all of the saving is in never fetching or decoding the skipped planes, not in the
 smaller texture. `Want { lo, hi, step }` carries this into `zarr.rs`, and everything
 downstream is one question — `Want::hits(base, len)`, does any sampled index land in
-this chunk? — asked of `chunk_ids`, `wanted_inner` and `unshard` in turn. `Acc::place`
+this chunk? — asked of `chunk_ids` and `wanted_inner` in turn (a whole shard goes through
+`wanted_inner` too). `Acc::place`
 steps its odometer by `step` and divides to get the destination plane;
 `Array::local_want` has to re-derive the first sampled index in each chunk rather than
 subtract the chunk origin from `lo`, or the phase drifts one chunk to the next.
@@ -223,11 +224,9 @@ next insert). Prefetching is what made this necessary — dropping everything wo
 let a speculative neighbour take the chunks on screen with it. Compressed bytes, keyed `"{store}#{path}"` — the
 store prefix matters, several images share one cache and chunk paths collide — plus
 `#i` for a shard's index and `#{n}` for its nth inner chunk.
-And finished volumes, keyed `"{store}#{level path}#{roi:?}"`. Both budgets come from
-`budgets()`, scaled by `navigator.deviceMemory`: 256 MB + 192 MB at the 4 GB baseline
-(what Firefox and Safari, which do not report it, get), half that on a 2 GB device,
-double on 8 GB or more, and the top of the range natively. The factor is clamped
-because the browser's real ceiling is not the machine — wasm32 caps a tab at a 4 GB
+And finished volumes, keyed `"{store}#{level path}#{roi:?}"`. The budgets are
+fixed, `CHUNK_BUDGET` 256 MB and `VOL_BUDGET` 192 MB, on every target: the browser's
+real ceiling is not the machine — wasm32 caps a tab at a 4 GB
 address space however much RAM there is, `memory.grow` never returns any, and one open
 image already wants ~250 MB resident with a ~200 MB `Acc::F32` spike on its first load.
 The chunk half
@@ -268,8 +267,8 @@ quantisation — is under 200 ms put together. **Decompression is the loader.**
 
 Three things follow, and they are why the per-voxel work was worth removing first:
 
-* **Nothing walks voxels any more.** `Array::plain`, `Array::unshard` and `Acc::place`
-  all copy *runs* of the fastest axis. Each used to run a rank-length loop per voxel —
+* **Nothing walks voxels any more.** `Array::place` (plain chunks and inner chunks
+  alike) and `Acc::place` both copy *runs* of the fastest axis. Each used to run a rank-length loop per voxel —
   `Acc::place`'s even matched axis names as strings in there.
 * **`Array::decode` takes the ROI** and skips inner chunks the caller never asked for.
   A shard is 512² of 256² inner chunks; a zoomed view touching one corner used to
@@ -393,7 +392,12 @@ focus (`install_copy_cut_paste` returns early otherwise), which on the web means
 one click on the page. A pasted *path* opens natively; the web clipboard only ever
 carries text, and a folder there still needs the picker.
 
-One glyph trap, the same one the plan warns about for emoji: `∓` is **not** in egui's
+Deliberately not done: colormap swatches in the combo box (the coefficients live
+only in `shader.wgsl`, and a Rust copy would drift — the `Cmap::tint` dot covers it),
+icons on the Dev panel or in place of the mode words, shortcut rebinding, a command
+palette, keyframe export, a layout manager.
+
+One glyph trap, the same one as for emoji: `∓` is **not** in egui's
 bundled monospace font and renders as ▯. Phosphor covers the icons, not the symbols —
 spell out anything like that, or check it in headless chromium.
 
@@ -435,7 +439,7 @@ otherwise one chunk allocates 167 MB and the tab dies.
 
 **Sharding** (`sharding_indexed`): index of `(offset, len)` u64 pairs, at the end unless
 `index_location` says start, plus 4 bytes when `index_codecs` include crc32c.
-`offset == u64::MAX` means an empty inner chunk (use the fill value). `unshard` walks
+`offset == u64::MAX` means an empty inner chunk (use the fill value). `Array::place` walks
 only the in-bounds part of each inner chunk — shards here are mostly padding.
 
 ## Metadata

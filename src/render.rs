@@ -253,24 +253,22 @@ impl egui_wgpu::CallbackTrait for Draw {
         };
         let mut dirty = false;
         let d = r.docs.entry(self.doc).or_default();
-        for (want, is_base) in [(&self.base, true), (&self.detail, false)] {
+        for (want, slot) in [(&self.base, &mut d.base), (&self.detail, &mut d.detail)] {
             let Some((gen, v)) = want else { continue };
-            let slot = if is_base { &d.base } else { &d.detail };
             if slot.as_ref().is_some_and(|s| s.gen == *gen) {
                 continue;
             }
-            let s = upload(device, queue, v, *gen);
-            if is_base {
-                d.base = Some(s);
-            } else {
-                d.detail = Some(s);
-            }
+            *slot = Some(upload(device, queue, v, *gen));
             dirty = true;
         }
         // the detail binding must always exist; point it at the base until one loads
-        if d.detail.is_none() && d.base.is_some() {
-            if let Some((gen, v)) = &self.base {
-                d.detail = Some(upload(device, queue, v, u64::MAX - *gen));
+        if d.detail.is_none() {
+            if let Some(b) = &d.base {
+                let stand_in = Slot {
+                    view: b.view.clone(),
+                    gen: u64::MAX - b.gen,
+                };
+                d.detail = Some(stand_in);
                 dirty = true;
             }
         }

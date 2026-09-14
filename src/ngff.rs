@@ -176,79 +176,72 @@ pub struct Volume {
 /// memcpy to hand out.
 #[derive(Default)]
 pub struct Cache {
-    map: HashMap<String, (u64, Arc<Vec<u8>>)>,
-    bytes: usize,
-    vols: HashMap<String, (u64, Arc<Volume>)>,
-    vol_bytes: usize,
+    chunks: Lru<Arc<Vec<u8>>>,
+    vols: Lru<Arc<Volume>>,
     /// Bumped on every touch; the entry holding the lowest one is the least recent.
     tick: u64,
 }
 
-/// Cache budgets, in bytes: compressed chunks, then decoded volumes.
-///
-/// The browser is the tight target. wasm32 has a 4 GB address space no matter how much
-/// RAM the machine has, `memory.grow` never gives any back, and one open image already
-/// wants ~250 MB resident with a ~200 MB spike (`Acc::F32`) during its first load. So
-/// the budget is scaled by `navigator.deviceMemory`, which reports RAM in GB rounded
-/// to a power of two and capped at 8 — the one hint a page gets. Missing (Firefox,
-/// Safari) reads as the 4 GB baseline, and the factor is clamped either way: a big
-/// machine still has the same 4 GB of address space to fragment.
-///
-/// Native has neither cap, so it just takes the top of the range.
-///
-/// ponytail: the clamp leaves exactly three outcomes — 128/96, 256/192, 512/384 MB —
-/// for ~30 lines and a `deviceMemory` probe. If no 2 GB device is ever measured to OOM
-/// on the baseline, this collapses to a `const` pair and `device_memory_gb` goes with
-/// it (the Dev panel's "GB device" readout is the only other caller).
-fn budgets() -> (usize, usize) {
-    static B: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
-    *B.get_or_init(|| {
-        let f = device_memory_gb() / 4.0;
-        let f = f.clamp(0.5, 2.0);
-        (
-            (256.0 * f) as usize * (1 << 20),
-            (192.0 * f) as usize * (1 << 20),
-        )
-    })
+/// Cache budgets, in bytes. The browser is the tight target: wasm32 has a 4 GB address
+/// space however much RAM the machine has, `memory.grow` never gives any back, and one
+/// open image already wants ~250 MB resident with a ~200 MB spike (`Acc::F32`) during
+/// its first load.
+const CHUNK_BUDGET: usize = 256 << 20;
+const VOL_BUDGET: usize = 192 << 20;
+
+/// One half of the cache: `(last touch, value, size in bytes)` per key.
+struct Lru<V> {
+    map: HashMap<String, (u64, V, usize)>,
+    bytes: usize,
 }
 
-#[cfg(target_arch = "wasm32")]
-fn device_memory_gb() -> f64 {
-    web_sys::window()
-        .and_then(|w| js_sys::Reflect::get(&w.navigator(), &"deviceMemory".into()).ok())
-        .and_then(|v| v.as_f64())
-        .filter(|g| *g > 0.0)
-        .unwrap_or(4.0)
-}
-
-#[cfg(not(target_arch = "wasm32"))]
-fn device_memory_gb() -> f64 {
-    8.0
-}
-
-/// Drops the least recently used entries until `bytes` is back under three quarters
-/// of `budget` — evicting only down to the line would evict again on the next insert.
-///
-/// ponytail: sorts the keys on overflow instead of keeping a linked list. Eviction is
-/// rare and a load is thousands of times more expensive; revisit if it shows up.
-fn evict<V>(
-    map: &mut HashMap<String, (u64, V)>,
-    bytes: &mut usize,
-    budget: usize,
-    size: impl Fn(&V) -> usize,
-) {
-    if *bytes <= budget {
-        return;
+impl<V> Default for Lru<V> {
+    fn default() -> Self {
+        Self {
+            map: HashMap::new(),
+            bytes: 0,
+        }
     }
-    let mut by_age: Vec<(u64, String)> = map.iter().map(|(k, v)| (v.0, k.clone())).collect();
-    by_age.sort_unstable();
-    for (_, k) in by_age {
-        if *bytes <= budget / 4 * 3 {
-            break;
+}
+
+impl<V: Clone> Lru<V> {
+    fn get(&mut self, key: &str, tick: u64) -> Option<V> {
+        let e = self.map.get_mut(key)?;
+        e.0 = tick;
+        Some(e.1.clone())
+    }
+
+    /// Over budget, drops the least recently used entries until `bytes` is back under
+    /// three quarters of it — evicting only down to the line would evict again on the
+    /// next insert.
+    ///
+    /// ponytail: sorts the keys on overflow instead of keeping a linked list. Eviction is
+    /// rare and a load is thousands of times more expensive; revisit if it shows up.
+    fn insert(&mut self, key: String, v: V, size: usize, tick: u64, budget: usize) {
+        self.bytes += size;
+        if let Some((_, _, old)) = self.map.insert(key, (tick, v, size)) {
+            self.bytes -= old;
         }
-        if let Some((_, v)) = map.remove(&k) {
-            *bytes -= size(&v);
+        if self.bytes <= budget {
+            return;
         }
+        let mut by_age: Vec<(u64, String)> =
+            self.map.iter().map(|(k, e)| (e.0, k.clone())).collect();
+        by_age.sort_unstable();
+        for (_, k) in by_age {
+            if self.bytes <= budget / 4 * 3 {
+                break;
+            }
+            if let Some((_, _, n)) = self.map.remove(&k) {
+                self.bytes -= n;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.map.clear();
+        self.bytes = 0;
     }
 }
 
@@ -257,65 +250,36 @@ impl Cache {
     /// chunks the view is actually made of.
     fn get(&mut self, key: &str) -> Option<Arc<Vec<u8>>> {
         self.tick += 1;
-        let t = self.tick;
-        let e = self.map.get_mut(key)?;
-        e.0 = t;
-        Some(e.1.clone())
+        self.chunks.get(key, self.tick)
     }
 
     fn insert(&mut self, key: String, v: Arc<Vec<u8>>) {
         self.tick += 1;
-        self.bytes += v.len();
-        if let Some((_, old)) = self.map.insert(key, (self.tick, v)) {
-            self.bytes -= old.len();
-        }
-        evict(&mut self.map, &mut self.bytes, budgets().0, |v| v.len());
+        let n = v.len();
+        self.chunks.insert(key, v, n, self.tick, CHUNK_BUDGET);
     }
 
     fn get_vol(&mut self, key: &str) -> Option<Arc<Volume>> {
         self.tick += 1;
-        let t = self.tick;
-        let e = self.vols.get_mut(key)?;
-        e.0 = t;
-        Some(e.1.clone())
+        self.vols.get(key, self.tick)
     }
 
     fn put_vol(&mut self, key: String, v: Arc<Volume>) {
         self.tick += 1;
-        self.vol_bytes += v.data.len();
-        if let Some((_, old)) = self.vols.insert(key, (self.tick, v)) {
-            self.vol_bytes -= old.data.len();
-        }
-        evict(&mut self.vols, &mut self.vol_bytes, budgets().1, |v| {
-            v.data.len()
-        });
+        let n = v.data.len();
+        self.vols.insert(key, v, n, self.tick, VOL_BUDGET);
     }
 
     /// Fill against budget for both halves, for the Dev panel.
     pub fn dev_line(&self) -> String {
-        let mb = |b: usize| b as f32 / (1 << 20) as f32;
-        let (c, v) = budgets();
+        let mb = |b: usize| b >> 20;
         format!(
-            "cache · chunks {:.0}/{:.0} MB · volumes {:.0}/{:.0} MB · {} GB device",
-            mb(self.bytes),
-            mb(c),
-            mb(self.vol_bytes),
-            mb(v),
-            device_memory_gb(),
+            "cache · chunks {}/{} MB · volumes {}/{} MB",
+            mb(self.chunks.bytes),
+            mb(CHUNK_BUDGET),
+            mb(self.vols.bytes),
+            mb(VOL_BUDGET),
         )
-    }
-
-    #[cfg(test)]
-    fn clear_vols(&mut self) {
-        self.vols.clear();
-        self.vol_bytes = 0;
-    }
-
-    #[cfg(test)]
-    fn clear_all(&mut self) {
-        self.map.clear();
-        self.bytes = 0;
-        self.clear_vols();
     }
 }
 
@@ -544,12 +508,14 @@ pub async fn discover(store: &Store) -> Result<Vec<Source>, String> {
         let mut v = Vec::new();
         match &ome.series {
             Some(list) => {
-                for (i, p) in list.iter().enumerate() {
-                    v.push(Source {
+                v = list
+                    .iter()
+                    .enumerate()
+                    .map(|(i, p)| Source {
                         label: format!("series {i}"),
                         path: p.clone(),
-                    });
-                }
+                    })
+                    .collect();
             }
             // the series list is optional: probe until one is missing
             None => {
@@ -587,10 +553,8 @@ async fn resolve(store: &Store, mut path: String) -> Result<(String, Ome), Strin
             .or(ome.wells.first())
             .cloned()
             .or_else(|| {
-                ome.bf2raw
-                    .then(|| ome.series.as_ref().and_then(|s| s.first().cloned()))
-                    .flatten()
-                    .or_else(|| ome.bf2raw.then(|| "0".to_string()))
+                let first = ome.series.as_ref().and_then(|s| s.first().cloned());
+                ome.bf2raw.then(|| first.unwrap_or_else(|| "0".into()))
             })
             .ok_or_else(|| format!("`{path}` is not an OME-NGFF image"))?;
         path = join(&path, &next);
@@ -977,6 +941,7 @@ pub async fn prefetch(
         .lock()
         .unwrap()
         .vols
+        .map
         .contains_key(&format!("{}#{pre}#{roi:?}", store.name()))
     {
         return;
@@ -1375,7 +1340,7 @@ mod tests {
             pollster::block_on(load_roi(&store, &img, roi, None, &cache, &p)).unwrap();
         // the volume cache would answer the warm run outright; this is timing the
         // decode path, so keep only the compressed chunks
-        cache.lock().unwrap().clear_vols();
+        cache.lock().unwrap().vols.clear();
         println!("cold  (f32 path) {t_cold}");
         let (_, t_warm) =
             pollster::block_on(load_roi(&store, &img, roi, Some(&cold.range), &cache, &p)).unwrap();
@@ -1398,7 +1363,9 @@ mod tests {
         // shard spans z (or t), this is the load that used to pull whole volumes
         // over the wire for one displayed plane.
         {
-            cache.lock().unwrap().clear_all();
+            let mut c = cache.lock().unwrap();
+            c.chunks.clear();
+            c.vols.clear();
         }
         let plane = Roi {
             level: lvl,
@@ -1677,16 +1644,16 @@ mod tests {
     fn eviction_keeps_what_was_used_last() {
         let mut c = Cache::default();
         let mb = Arc::new(vec![0u8; 8 << 20]);
-        let n = budgets().0 / mb.len(); // exactly on budget: nothing evicted yet
+        let n = CHUNK_BUDGET / mb.len(); // exactly on budget: nothing evicted yet
         for i in 0..n {
             c.insert(format!("k{i}"), mb.clone());
         }
-        assert_eq!(c.map.len(), n);
+        assert_eq!(c.chunks.map.len(), n);
         c.get("k0").unwrap(); // k0 is now the newest, k1 the oldest
         for i in n..n + 2 {
             c.insert(format!("k{i}"), mb.clone());
         }
-        assert!(c.bytes <= budgets().0 && c.bytes == c.map.len() * mb.len());
+        assert!(c.chunks.bytes <= CHUNK_BUDGET && c.chunks.bytes == c.chunks.map.len() * mb.len());
         assert!(c.get("k0").is_some(), "the touched entry was evicted");
         assert!(c.get("k1").is_none(), "the oldest entry survived");
         assert!(c.get(&format!("k{}", n + 1)).is_some());

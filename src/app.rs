@@ -1721,11 +1721,7 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(RichText::new("MODE:").strong());
             // an overlay follows its host, so the switches act on the host
-            let target = self.docs.get(self.active).and_then(|d| match d.overlay_on {
-                None => Some(self.active),
-                Some(h) => self.docs.iter().position(|x| x.id == h),
-            });
-            let mut m = target.map_or(self.mode, |i| self.docs[i].mode);
+            let mut m = self.mode_target().map_or(self.mode, |i| self.docs[i].mode);
             let before = m;
             for (v, g, c, t) in [
                 (Mode::Two, ico::SQUARES_FOUR, ACCENT, "2D"),
@@ -2040,13 +2036,17 @@ impl App {
     /// follows the image it is pinned to — and makes it the default for the next one.
     fn set_mode(&mut self, m: Mode) {
         self.mode = m;
-        let target = self.docs.get(self.active).and_then(|d| match d.overlay_on {
-            None => Some(self.active),
-            Some(h) => self.docs.iter().position(|x| x.id == h),
-        });
-        if let Some(i) = target {
+        if let Some(i) = self.mode_target() {
             self.docs[i].mode = m;
         }
+    }
+
+    /// The image a mode switch acts on: the active one, or its host if it is an overlay.
+    fn mode_target(&self) -> Option<usize> {
+        self.docs.get(self.active).and_then(|d| match d.overlay_on {
+            None => Some(self.active),
+            Some(h) => self.docs.iter().position(|x| x.id == h),
+        })
     }
 
     /// Copies pan, zoom and crosshair from `from` to every other image of the same

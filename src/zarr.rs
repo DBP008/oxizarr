@@ -328,43 +328,31 @@ impl Array {
         if eff.is_empty() || eff.contains(&0) {
             return Ok(vec![]);
         }
-        match &self.shard {
-            None => self.plain(&self.chain.decode(raw)?, &eff),
-            Some(sh) => {
-                let local = self.local_want(ci, want, &eff);
-                self.unshard(sh, raw, &eff, &local)
-            }
-        }
-    }
-
-    /// Pulls the in-bounds box out of a full (fill-padded) chunk buffer.
-    fn plain(&self, bytes: &[u8], eff: &[usize]) -> Result<Vec<f32>, String> {
-        let rank = self.chunks.len();
-        let mut out = vec![0.0f32; eff.iter().product()];
-        let (sz, big) = (self.dtype.size(), self.chain.big);
-        // C order, so the last axis is contiguous in the buffer and in `out` alike:
-        // convert it a row at a time instead of recomputing a flat index per voxel.
-        let (si, di) = (strides(&self.chunks), strides(eff));
-        let (last, run) = (rank - 1, eff[rank - 1]);
-        let mut idx = vec![0usize; rank];
-        'rows: loop {
-            let src: usize = (0..rank).map(|i| idx[i] * si[i]).sum();
-            let dst: usize = (0..rank).map(|i| idx[i] * di[i]).sum();
-            let row = bytes
-                .get(src * sz..(src + run) * sz)
-                .ok_or("chunk shorter than its shape")?;
-            for (o, b) in out[dst..dst + run].iter_mut().zip(row.chunks_exact(sz)) {
-                *o = self.dtype.read(b, big);
-            }
-            for i in (0..last).rev() {
-                idx[i] += 1;
-                if idx[i] < eff[i] {
-                    continue 'rows;
-                }
-                idx[i] = 0;
-            }
+        let Some((off, len)) = self.index_span() else {
+            let mut out = vec![0.0f32; eff.iter().product()];
+            let zero = vec![0; eff.len()];
+            let bytes = self.chain.decode(raw)?;
+            self.place(&self.chunks, self.chain.big, &zero, &bytes, &eff, &mut out)?;
             return Ok(out);
+        };
+        // a whole shard is the partial read with every span already in hand
+        if raw.len() < len {
+            return Err("shard shorter than its index".into());
         }
+        let index = if off < 0 {
+            &raw[raw.len() - len..]
+        } else {
+            &raw[..len]
+        };
+        let parts = self
+            .wanted_inner(index, ci, want)
+            .into_iter()
+            .map(|(s, o, l)| {
+                let b = raw.get(o as usize..(o + l) as usize);
+                Ok((s, b.ok_or("shard index out of range")?))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        self.decode_parts(ci, &parts)
     }
 
     /// Grid of inner chunks inside one shard.
@@ -479,56 +467,18 @@ impl Array {
         let mut out = vec![self.fill; eff.iter().product()];
         for (s, raw) in parts {
             let base = self.sub_base(sh, &grid, *s);
-            self.place_inner(sh, &base, &sh.codecs.decode(raw)?, &eff, &mut out)?;
+            let bytes = sh.codecs.decode(raw)?;
+            self.place(&sh.inner, sh.codecs.big, &base, &bytes, &eff, &mut out)?;
         }
         Ok(out)
     }
 
-    /// Expands a shard by decoding the inner chunks that reach into the array.
-    fn unshard(
+    /// Copies one decoded block — C order over `inner`, sitting at `base` inside the
+    /// chunk — into the chunk's in-bounds buffer, a row of the last axis at a time.
+    fn place(
         &self,
-        sh: &Shard,
-        raw: &[u8],
-        eff: &[usize],
-        want: &[Want],
-    ) -> Result<Vec<f32>, String> {
-        let rank = self.chunks.len();
-        let grid = self.grid(sh);
-        let nsub: usize = grid.iter().product();
-        let idx_len = nsub * 16 + if sh.index_crc { 4 } else { 0 };
-        if raw.len() < idx_len {
-            return Err("shard shorter than its index".into());
-        }
-        let index = if sh.index_at_end {
-            &raw[raw.len() - idx_len..]
-        } else {
-            &raw[..idx_len]
-        };
-        let mut out = vec![self.fill; eff.iter().product()];
-
-        for s in 0..nsub {
-            let off = u64::from_le_bytes(index[s * 16..s * 16 + 8].try_into().unwrap());
-            let len = u64::from_le_bytes(index[s * 16 + 8..s * 16 + 16].try_into().unwrap());
-            if off == u64::MAX || len == 0 {
-                continue; // empty inner chunk: keep the fill value
-            }
-            let base = self.sub_base(sh, &grid, s);
-            if (0..rank).any(|i| !want[i].hits(base[i], sh.inner[i])) {
-                continue; // outside the array, or outside what the caller asked for
-            }
-            let (a, b) = (off as usize, (off + len) as usize);
-            let bytes = sh
-                .codecs
-                .decode(raw.get(a..b).ok_or("shard index out of range")?)?;
-            self.place_inner(sh, &base, &bytes, eff, &mut out)?;
-        }
-        Ok(out)
-    }
-
-    /// Copies one decoded inner chunk into the shard's in-bounds buffer.
-    fn place_inner(
-        &self,
-        sh: &Shard,
+        inner: &[usize],
+        big: bool,
         base: &[usize],
         bytes: &[u8],
         eff: &[usize],
@@ -538,14 +488,12 @@ impl Array {
         if (0..rank).any(|i| base[i] >= eff[i]) {
             return Ok(()); // wholly outside the array
         }
-        // walk only the part of the inner chunk that lands inside the array:
+        // walk only the part of the block that lands inside the array:
         // shards are mostly padding here, so touching all of it is wasteful
-        let lim: Vec<usize> = (0..rank)
-            .map(|i| sh.inner[i].min(eff[i] - base[i]))
-            .collect();
-        let (si, di) = (strides(&sh.inner), strides(eff));
+        let lim: Vec<usize> = (0..rank).map(|i| inner[i].min(eff[i] - base[i])).collect();
+        let (si, di) = (strides(inner), strides(eff));
         let dst0: usize = (0..rank).map(|i| base[i] * di[i]).sum();
-        let (sz, big) = (self.dtype.size(), sh.codecs.big);
+        let sz = self.dtype.size();
         let run = lim[rank - 1];
         let mut sub = vec![0usize; rank];
         'e: loop {

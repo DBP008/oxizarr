@@ -11,6 +11,10 @@ pub fn spawn<F: Future<Output = ()> + 'static>(f: F) {
     wasm_bindgen_futures::spawn_local(f);
 }
 
+fn url(base: &str, key: &str) -> String {
+    format!("{}/{}", base.trim_end_matches('/'), key)
+}
+
 #[derive(Clone)]
 pub enum Store {
     Http(String),
@@ -38,8 +42,7 @@ impl Store {
     pub async fn get_range(&self, key: &str, off: i64, len: usize) -> Option<Vec<u8>> {
         match self {
             Store::Http(base) => {
-                let url = format!("{}/{}", base.trim_end_matches('/'), key);
-                let mut req = ehttp::Request::get(&url);
+                let mut req = ehttp::Request::get(url(base, key));
                 req.headers.insert(
                     "Range",
                     if off < 0 {
@@ -74,8 +77,9 @@ impl Store {
     pub async fn get(&self, key: &str) -> Option<Vec<u8>> {
         match self {
             Store::Http(base) => {
-                let url = format!("{}/{}", base.trim_end_matches('/'), key);
-                let r = ehttp::fetch_async(ehttp::Request::get(&url)).await.ok()?;
+                let r = ehttp::fetch_async(ehttp::Request::get(url(base, key)))
+                    .await
+                    .ok()?;
                 r.ok.then_some(r.bytes)
             }
             #[cfg(not(target_arch = "wasm32"))]
