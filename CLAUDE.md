@@ -381,11 +381,12 @@ The bindings are also listed in **Help** (top bar, beside Dev), a window like th
 one. `App::help_panel` holds its own copy of the table — if it and `App::keys` ever
 disagree, `keys` is the one that is right.
 
-The empty state is `App::gallery`: every store in `examples_stores.txt`, as buttons,
-plus **Demo**, which opens all of them at once and cycles 2D / Ortho / 3D across the
-panes (`App::demo`, which has to clear `Doc::fresh` — `on_image` otherwise forces 2D on
-a first load). The file is pulled in with `include_str!`, so the wasm build has it and
-the list lives in one place; the format is a name line, then a URL line. Dropped folders
+The empty state is `App::gallery`: large text and one **Demo** button, which opens
+every store in `app::EXAMPLES` at once, each in its own mode and optional colormap
+(`App::demo`, which has to clear `Doc::fresh` — `on_image` otherwise forces 2D on a
+first load; `Doc::cmap` is applied to every channel there). A label image whose host is
+in 3D opens in a 3D pane of its own rather than as an overlay (`App::open_label`), since
+overlays are slice-only. Dropped folders
 (native; the browser only hands out a directory handle through the picker) and pasted
 URLs open through `App::dropped` — a paste anywhere but a text field, so the launch
 screen needs no aiming. eframe only delivers `Event::Paste` while the canvas itself has

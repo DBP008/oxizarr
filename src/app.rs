@@ -131,6 +131,8 @@ struct Doc {
     slot_base: u64,
     /// True until the first image loads, when the mode is still up for grabs.
     fresh: bool,
+    /// Colormap forced on every channel when the image loads (the demo asks for one).
+    cmap: Option<Cmap>,
     /// Drawn on top of this image instead of in a pane of its own.
     overlay_on: Option<u64>,
     opacity: f32,
@@ -191,6 +193,7 @@ impl Doc {
             iso: 0.35,
             slot_base: 0,
             fresh: true,
+            cmap: None,
             overlay_on: None,
             opacity: 0.6,
             panels: vec![],
@@ -392,7 +395,7 @@ impl Doc {
         self.request(roi, false, ctx);
     }
 
-    fn on_image(&mut self, img: Image, ctx: &egui::Context) {
+    fn on_image(&mut self, mut img: Image, ctx: &egui::Context) {
         let v = img.voxel(0);
         self.status = format!(
             "{}{} level(s) · axes {} · voxel {:.3}×{:.3}×{:.3} {}",
@@ -435,6 +438,9 @@ impl Doc {
         if self.fresh {
             self.fresh = false;
             self.mode = Mode::Two;
+        }
+        if let Some(m) = self.cmap {
+            img.channels.iter_mut().for_each(|c| c.cmap = m);
         }
         self.img = Some(img);
         self.load_base(ctx);
@@ -1310,18 +1316,14 @@ impl Doc {
     }
 }
 
-/// The catalogue in `examples_stores.txt` — a name line, then a URL line. Embedded
-/// with `include_str!` so the wasm build has it too, and parsed rather than copied
-/// into a const, so the file stays the one place the list lives.
-fn examples() -> Vec<(&'static str, &'static str)> {
-    let mut l = include_str!("../examples_stores.txt")
-        .lines()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    std::iter::from_fn(move || Some((l.next()?, l.next()?)))
-        .filter(|(_, u)| u.starts_with("http"))
-        .collect()
-}
+/// The demo: every sample, in the mode (and colormap) that shows it off.
+const EXAMPLES: [(&str, Mode, Option<Cmap>); 5] = [
+    ("https://livingobjects.ebi.ac.uk/idr/zarr/v0.5/idr0051/180712_H2B_22ss_Courtney1_20180712-163837_p00_c00_preview.zarr", Mode::Two, None),
+    ("https://livingobjects.ebi.ac.uk/idr/zarr/v0.5/idr0066/ExpA_VIP_ASLM_on.zarr", Mode::Ortho, None),
+    ("https://livingobjects.ebi.ac.uk/idr/zarr/v0.5/idr0066/ExpD_chicken_embryo_MIP.ome.zarr", Mode::Two, Some(Cmap::Viridis)),
+    ("https://livingobjects.ebi.ac.uk/idr/zarr/v0.5/idr0062A/6001240_labels.zarr", Mode::Three, None),
+    ("https://livingobjects.ebi.ac.uk/idr/zarr/v0.4/idr0044A/4007801.zarr", Mode::Ortho, None),
+];
 
 /// Titles come from dataset names and can be very long; keep the UI readable.
 fn short(s: &str, n: usize) -> String {
@@ -1463,13 +1465,29 @@ impl App {
         self.next_id += 1;
         let mut doc = Doc::new(self.next_id, store, self.mode, self.tx.clone(), self);
         doc.title = format!("labels: {}", path.rsplit('/').next().unwrap_or("0"));
-        doc.overlay_on = Some(host);
+        match self.docs.iter().find(|d| d.id == host) {
+            // overlays are slice-only; in 3D the labels get a 3D pane of their own
+            Some(h) if h.mode == Mode::Three => {
+                doc.mode = Mode::Three;
+                doc.fresh = false;
+            }
+            _ => doc.overlay_on = Some(host),
+        }
         doc.sources = vec![Source {
             label: "labels".into(),
             path,
         }];
         doc.open_source(ctx);
-        self.docs.push(doc);
+        // right after its host, so a 3D label pane tiles next to the data
+        let at = self
+            .docs
+            .iter()
+            .position(|d| d.id == host)
+            .map_or(self.docs.len(), |i| i + 1);
+        if self.active >= at {
+            self.active += 1;
+        }
+        self.docs.insert(at, doc);
     }
 
     fn poll(&mut self, ctx: &egui::Context) {
@@ -1899,72 +1917,47 @@ impl App {
     /// The empty state: something to click. The app otherwise opens on a black canvas
     /// and a text field, which tells a first-time visitor nothing.
     fn gallery(&mut self, ui: &mut egui::Ui, rect: egui::Rect) {
-        let list = examples();
-        let (mut open, mut demo) = (None, false);
-        let w = 460.0f32.min(rect.width() - 32.0);
-        let inner = egui::Rect::from_center_size(
-            rect.center(),
-            Vec2::new(w, (list.len() as f32 * 42.0 + 140.0).min(rect.height())),
-        );
+        let w = 560.0f32.min(rect.width() - 32.0);
+        let inner =
+            egui::Rect::from_center_size(rect.center(), Vec2::new(w, 220.0f32.min(rect.height())));
+        let mut demo = false;
         ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
-            ui.vertical_centered_justified(|ui| {
-                ui.add(egui::Label::new(iconed(
-                    ico::FLASK,
-                    ACCENT,
-                    "  Open a sample dataset",
-                )));
+            ui.vertical_centered(|ui| {
+                ui.label(RichText::new("Open a store").size(28.0));
                 ui.label(
-                    RichText::new("…or press Ctrl+V with a store URL, or drop a folder here")
-                        .small()
-                        .color(Color32::from_gray(130)),
+                    RichText::new("Press Ctrl+V with a store URL, or drop a folder here")
+                        .size(18.0)
+                        .color(Color32::from_gray(150)),
                 );
-                ui.add_space(10.0);
-                for (name, url) in &list {
-                    let b = ui.add(
-                        egui::Button::new(iconed(ico::IMAGE_SQUARE, ACCENT, name))
-                            .min_size(Vec2::new(0.0, 34.0)),
-                    );
-                    if b.on_hover_text(*url).clicked() {
-                        open = Some(*url);
-                    }
-                    ui.add_space(6.0);
-                }
-                ui.add_space(10.0);
+                ui.add_space(24.0);
                 demo = ui
                     .add(
-                        egui::Button::new(iconed(ico::ROCKET_LAUNCH, AMBER, "Demo — open all"))
-                            .min_size(Vec2::new(0.0, 34.0)),
+                        egui::Button::new(
+                            RichText::new(format!("{}  Demo", ico::ROCKET_LAUNCH))
+                                .size(18.0)
+                                .color(AMBER),
+                        )
+                        .min_size(Vec2::new(200.0, 38.0)),
                     )
-                    .on_hover_text(format!(
-                        "Open all {} at once, tiled, cycling 2D / Ortho / 3D.\n\
-                         They load in parallel — give it a moment.",
-                        list.len()
-                    ))
+                    .on_hover_text("Open the sample stores at once, tiled — give it a moment.")
                     .clicked();
             });
         });
-        let ctx = ui.ctx().clone();
-        if let Some(u) = open {
-            self.url = u.to_string();
-            self.open(Store::Http(u.to_string()), &ctx);
-        }
         if demo {
-            self.demo(&ctx);
+            self.demo(&ui.ctx().clone());
         }
     }
 
-    /// Every example at once, one per pane, each in a different mode — the fastest
-    /// way to see what the viewer does, and the sweep a format change is checked
-    /// against anyway.
+    /// Every sample at once, one per pane, each in the mode that suits it — the
+    /// fastest way to see what the viewer does.
     fn demo(&mut self, ctx: &egui::Context) {
-        const MODES: [Mode; 3] = [Mode::Two, Mode::Ortho, Mode::Three];
-        for (i, (_, url)) in examples().iter().enumerate() {
+        for (url, mode, cmap) in EXAMPLES {
             self.open(Store::Http(url.to_string()), ctx);
-            if let Some(d) = self.docs.last_mut() {
-                d.mode = MODES[i % MODES.len()];
-                // `on_image` forces 2D on a first load; this one was asked for
-                d.fresh = false;
-            }
+            let d = self.docs.last_mut().unwrap();
+            d.mode = mode;
+            d.cmap = cmap;
+            // `on_image` forces 2D on a first load; this one was asked for
+            d.fresh = false;
         }
     }
 
