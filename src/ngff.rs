@@ -160,7 +160,8 @@ pub struct Volume {
     pub nc: usize,
     pub data: Vec<u8>,
     pub range: Vec<(f32, f32)>,
-    /// 64-bin intensity histogram per channel, over `range`. Taken from the packed
+    /// 64-bin intensity histogram per channel, over `range`; all zero unless this was
+    /// the image's first (range-discovering) load. Taken from the packed
     /// bytes — quantisation is linear, so bin `b>>2` is the same histogram the f32
     /// values would give, and it exists on the u8 path too, which never sees them.
     pub bins: Vec<[u32; 64]>,
@@ -1161,6 +1162,8 @@ pub async fn load_roi(
     }
 
     let t = now_ms();
+    // only the first load of an image bins: the doc keeps those and never asks again
+    let first = matches!(acc, Acc::F32(_));
     let (data, range) = match acc {
         Acc::U8(v) => (v, known.unwrap()),
         Acc::F32(v) => {
@@ -1206,7 +1209,7 @@ pub async fn load_roi(
     progress.store(100, Ordering::Relaxed);
     // Channels are whole planes, so the plane counter gives the channel.
     let mut bins = vec![[0u32; 64]; nc];
-    if !is_label {
+    if !is_label && first {
         for (p, plane) in data.chunks(sx * sy).enumerate() {
             let b = &mut bins[p % nc];
             for x in plane {

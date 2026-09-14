@@ -325,7 +325,7 @@ purged in `update` when an image closes).
 
 * **Overlays** — `Doc::overlay_on` points at a host. `viewport()` records a `Panel` per
   slice viewport (rect + the slice plane); `draw_over()` replays those with the
-  overlay's own textures. Only slices are recorded, so overlays are 2D/Ortho only. The host's `placed`/`cross`/`mode` are copied into the overlay first, so
+  overlay's own textures. The 3D view records one too, carrying its camera, so an overlay ray-marches its own volume on top (no depth test: labels always sit in front). The host's `placed`/`cross`/`mode` are copied into the overlay first, so
   it streams the same region from its own pyramid.
 * **Tiling** — visible non-overlay docs fill the central panel. Column count minimises
   cell aspect distortion; cells are uniform, and a short last row spreads over the
@@ -362,7 +362,8 @@ values under the cursor out of `Doc::base`, de-quantised back through `Volume::r
 the loaded box, which is the honest answer.
 
 **Histograms** are 64 bins per channel on `Volume`, taken from the *packed* bytes at the
-end of `load_roi` (`bin = b >> 2`). Quantisation is linear, so this is the histogram the
+end of the image's first load only (`Acc::F32`, `bin = b >> 2`) and kept on `Doc::bins`
+beside `norm`; later loads never bin again. Quantisation is linear, so this is the histogram the
 f32 values would give — and it exists on the `Acc::U8` path too, which never sees them.
 One pass over the volume, ~20 ms against a ~2 s load. `range_slider` paints them behind
 the track with a log height so a long tail still shows, and `percentiles` reads the
@@ -384,9 +385,7 @@ disagree, `keys` is the one that is right.
 The empty state is `App::gallery`: large text and one **Demo** button, which opens
 every store in `app::EXAMPLES` at once, each in its own mode and optional colormap
 (`App::demo`, which has to clear `Doc::fresh` — `on_image` otherwise forces 2D on a
-first load; `Doc::cmap` is applied to every channel there). A label image whose host is
-in 3D opens in a 3D pane of its own rather than as an overlay (`App::open_label`), since
-overlays are slice-only. Dropped folders
+first load; `Doc::cmap` is applied to every channel there). A label image always opens as an overlay on its host (`App::open_label`), 3D included. Dropped folders
 (native; the browser only hands out a directory handle through the picker) and pasted
 URLs open through `App::dropped` — a paste anywhere but a text field, so the launch
 screen needs no aiming. eframe only delivers `Event::Paste` while the canvas itself has

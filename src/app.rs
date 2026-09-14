@@ -55,8 +55,7 @@ struct Placed {
 #[derive(Clone, Copy)]
 struct Panel {
     rect: egui::Rect,
-    p0: [f32; 4],
-    p1: [f32; 4],
+    u: Uni,
 }
 
 #[derive(PartialEq, Clone, Copy)]
@@ -100,6 +99,8 @@ struct Doc {
     prefetched: Option<Roi>,
     stop_prefetch: Arc<AtomicBool>,
     norm: Option<Vec<(f32, f32)>>,
+    /// Histograms from the image's first load, taken once with `norm` and kept.
+    bins: Vec<[u32; 64]>,
 
     status: String,
     /// Where the last streamed load's time went. Shown under the status line.
@@ -172,6 +173,7 @@ impl Doc {
             due: 0.0,
             base_due: f64::INFINITY,
             norm: None,
+            bins: vec![],
             status: "reading…".into(),
             timing: String::new(),
             visible: true,
@@ -219,6 +221,7 @@ impl Doc {
         self.base = None;
         self.detail = None;
         self.norm = None;
+        self.bins.clear();
         self.prefetched = None;
         self.busy_base = true;
         let (store, tx, ctx, id) = (self.store.clone(), self.tx.clone(), ctx.clone(), self.id);
@@ -456,6 +459,7 @@ impl Doc {
         // an Option per channel, all the way through `load_roi`'s `fixed`.
         if self.norm.is_none() && v.data.iter().any(|&b| b != 0) {
             self.norm = Some(v.range.clone());
+            self.bins = v.bins.clone();
             if let Some(img) = self.img.as_mut() {
                 for (c, r) in img.channels.iter_mut().zip(&v.range) {
                     c.dmin = r.0;
@@ -870,11 +874,7 @@ impl Doc {
         u.p0[0] = axis as f32;
         u.p0[1] = self.cross[axis];
         u.p1 = [off[0], off[1], scale[0], scale[1]];
-        self.panels.push(Panel {
-            rect,
-            p0: u.p0,
-            p1: u.p1,
-        });
+        self.panels.push(Panel { rect, u });
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
             self.callback(axis as u64, u),
@@ -973,6 +973,7 @@ impl Doc {
         let mut u = self.uni();
         u.cam = [eye.x, eye.y, eye.z, 1.0];
         u.inv_vp = inv.to_cols_array_2d();
+        self.panels.push(Panel { rect, u });
         ui.painter().add(egui_wgpu::Callback::new_paint_callback(
             rect,
             self.callback(3, u),
@@ -1074,9 +1075,11 @@ impl Doc {
         }
         for (i, p) in panels.iter().enumerate().take(VIEWS as usize) {
             let mut u = self.uni();
-            u.p0[0] = p.p0[0];
-            u.p0[1] = p.p0[1];
-            u.p1 = p.p1;
+            u.p0[0] = p.u.p0[0];
+            u.p0[1] = p.u.p0[1];
+            u.p1 = p.u.p1;
+            u.cam = p.u.cam;
+            u.inv_vp = p.u.inv_vp;
             ui.painter().add(egui_wgpu::Callback::new_paint_callback(
                 p.rect,
                 self.callback(i as u64, u),
@@ -1301,10 +1304,9 @@ impl Doc {
         ui.separator();
         ui.label(RichText::new("Channels").strong());
         let nc = self.base.as_ref().map_or(img.channels.len(), |v| v.nc);
-        let vol = self.base.clone();
         if let Some(im) = &mut self.img {
             let n = im.channels.len().min(nc);
-            channels_ui(ui, &mut im.channels[..n], vol.as_deref());
+            channels_ui(ui, &mut im.channels[..n], &self.bins);
         }
 
         // playback advances one frame per completed load, so it needs no debounce;
@@ -1465,14 +1467,7 @@ impl App {
         self.next_id += 1;
         let mut doc = Doc::new(self.next_id, store, self.mode, self.tx.clone(), self);
         doc.title = format!("labels: {}", path.rsplit('/').next().unwrap_or("0"));
-        match self.docs.iter().find(|d| d.id == host) {
-            // overlays are slice-only; in 3D the labels get a 3D pane of their own
-            Some(h) if h.mode == Mode::Three => {
-                doc.mode = Mode::Three;
-                doc.fresh = false;
-            }
-            _ => doc.overlay_on = Some(host),
-        }
+        doc.overlay_on = Some(host);
         doc.sources = vec![Source {
             label: "labels".into(),
             path,
@@ -2204,10 +2199,10 @@ fn iconed(glyph: &str, c: Color32, text: &str) -> egui::text::LayoutJob {
 
 /// The channel list: an eye, a colour dot, the colormap, and a contrast window with
 /// the volume's own histogram behind it. Alt-click an eye to solo that channel.
-fn channels_ui(ui: &mut egui::Ui, chans: &mut [Channel], vol: Option<&Volume>) {
+fn channels_ui(ui: &mut egui::Ui, chans: &mut [Channel], hist: &[[u32; 64]]) {
     let mut solo = None;
     for (i, c) in chans.iter_mut().enumerate() {
-        let bins = vol.and_then(|v| v.bins.get(i));
+        let bins = hist.get(i);
         ui.horizontal(|ui| {
             // the eye wears the channel's own colour, so the list reads at a glance
             let t = c.cmap.tint().unwrap_or(c.color);
