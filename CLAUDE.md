@@ -332,6 +332,57 @@ purged in `update` when an image closes).
 * **Sync** — `sync_views` copies pan, zoom, crosshair and camera from the active doc to
   every other one with the same level-0 dims, every frame.
 
+## Annotations
+
+Points and shapes drawn on the slice views, with napari's tool vocabulary. Nothing is
+written to the store — `Store` is read-only, and there is no settled OME-NGFF geometry
+layout to conform to — so marks round-trip through the clipboard as JSON.
+
+One `Ann` covers every tool. napari splits Points and Shapes into two layers because a
+layer is one ndarray of fixed width; there is no array here, so there is no reason to
+split. Vertices are normalised and in **view order (z, y, x)**, the same order as
+`Doc::cross`, so the plane axes index them directly; `axis` is the plane the mark was
+drawn on and `v[i][axis]` is that plane. On `Doc`: `anns`, `tool` (`None` is select),
+`sel`, and `draw` — the mark being built a vertex at a time. That is the whole state.
+
+**Where it plugs in.** `Doc::slice` already has the mapping both ways, so both halves
+live there: `ann_input` runs *before* the pan/crosshair block and claims the drag
+(`Drag::Ann(i, vertex)`) when a tool is live or a mark is under the cursor; `ann_draw`
+runs after the paint callback, so marks sit on top of the pixels. The crosshair and
+`fit()` are guarded off while either is true, or clicking to annotate also moves the
+crosshair. A mark is drawn only in the plane it was made on, so 2D and Ortho; the 3D
+view would need unprojection through `inv_vp` and a depth answer nothing else asks for.
+
+**`on_plane` is the trap.** `dims` is (x, y, z) and view order is its reverse, so the
+tolerance is `0.5 / dims[2 - axis]` — half a level-0 voxel. Get the `2 - axis` wrong
+and either every mark shows in every plane or none of them ever appear.
+
+**Fills.** Fill first, outline over it; the alpha of `Ann::col` *is* the fill's, so one
+picker covers both and an unfilled shape is just alpha 0. `Shape::convex_polygon` is
+only correct while the polygon is convex, and an outline drawn around a cell usually is
+not, so a polygon is triangulated by ear clipping into a `Mesh`. The point-in-triangle
+and winding tests that needs give `inside()` for free, which is what makes clicking the
+middle of a filled region select it.
+
+**Round-trip, napari first.** `export` writes level-0 pixels in (t, z, y, x) with
+`shape_type` spelled napari's way, so the JSON is a one-liner on the other side:
+
+```python
+viewer.add_shapes(d["shapes"], shape_type=d["shape_types"])
+viewer.add_points(d["points"])
+```
+
+napari puts pixel *centres* on integers, so a normalised coordinate loses a half on the
+way out and gains it back on the way in. The **plane axis is snapped** to its slice and
+the in-plane ones stay fractional: round the plane axis the naive way and a mark can
+come back half a voxel out, which is exactly the `on_plane` tolerance — it pastes
+successfully and never draws. Import reuses the paste branch in `App::dropped`, ahead
+of the URL check and behind the same `wants_keyboard_input` guard, so pasting a label
+into a text field does not import it.
+
+Deliberately not done: rotation handles (a rotated rectangle is a 4-vertex polygon),
+undo, 3D shapes, layers, holes in polygons, writing to the store.
+
 ## Input and the front of it
 
 **Keyboard** is one `App::keys` block, guarded by `ctx.wants_keyboard_input()` — without
@@ -349,6 +400,7 @@ second press parks the focus in the text field and the whole keyboard goes quiet
 | `1` `2` `3` | 2D / Ortho / 3D |
 | `F`, double-click | fit (`Doc::fit`: views and camera back to default) |
 | `Tab` | sidebar |
+| `A` | next annotation tool; `Enter` closes a shape, `Esc` cancels, `Del` deletes |
 
 z and t both go through `Doc::nudge_z` / `nudge_t`, which move level-0 indices; the
 reload is `stream`'s existing `base_due` debounce, so a scrub does not chase itself.
@@ -504,6 +556,8 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | `ngff::cached_volume_matches_the_load_it_replaces` | a volume-cache hit equals the load it stands in for, and a different quantisation range does not hit |
 | `ngff::roi_matches_the_full_read` | a streamed tile equals the same window of a full read |
 | `ngff::timepoint_picks_its_own_plane` | *(`#[ignore]`d, network)* `t` on a real tczyx store: two timepoints differ, and a tile matches the full read at that `t` |
+| `app::annotations_land_where_they_were_drawn` | plane visibility with the `2 - axis` trap in it, the hit test picking a vertex over an edge and a fill over neither, and ear clipping covering a concave polygon exactly once |
+| `app::annotations_round_trip_through_json` | an exported document reads back as the same marks, in the same planes and colours |
 | `ngff::place_lands_every_voxel_where_the_full_array_has_it` | `Acc::place`'s row copies, over a full tczyx grid with a pinned axis and chunks clipping at every edge — at `zstep` 1, 2 and 3, so a step has to keep its phase across a chunk boundary |
 
 `roi_matches_the_full_read` is the important one — it is what makes streaming safe, and

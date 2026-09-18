@@ -63,6 +63,8 @@ enum Drag {
     None,
     Pan,
     Cross,
+    /// A mark being drawn, moved (`None`) or edited at one vertex (`Some(k)`).
+    Ann(usize, Option<usize>),
 }
 
 // =========================================================================
@@ -138,6 +140,13 @@ struct Doc {
     overlay_on: Option<u64>,
     opacity: f32,
     panels: Vec<Panel>,
+
+    /// Marks drawn on this image, the tool drawing them (`None` is select), the
+    /// selected one, and the one being built a vertex at a time.
+    anns: Vec<Ann>,
+    tool: Option<Kind>,
+    sel: Option<usize>,
+    draw: Option<usize>,
 }
 
 impl Doc {
@@ -199,6 +208,10 @@ impl Doc {
             overlay_on: None,
             opacity: 0.6,
             panels: vec![],
+            anns: vec![],
+            tool: None,
+            sel: None,
+            draw: None,
         }
     }
 
@@ -825,7 +838,10 @@ impl Doc {
         let v = self.views[axis];
         let off0 = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
 
-        if resp.drag_started() {
+        // annotations claim the drag first: with a tool live, or a mark under the
+        // cursor, a drag is drawing, not panning
+        self.ann_input(&resp, rect, axis, off0, scale);
+        if resp.drag_started() && !matches!(self.drag, Drag::Ann(..)) {
             let near = resp.interact_pointer_pos().is_some_and(|p| {
                 let q = plane(p, off0);
                 self.mode == Mode::Ortho
@@ -850,12 +866,14 @@ impl Doc {
         let v = self.views[axis];
         let off = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
 
-        if resp.double_clicked() {
+        let annotating = self.tool.is_some() || matches!(self.drag, Drag::Ann(..));
+        if resp.double_clicked() && !annotating {
             self.fit();
         }
         // A click sets the crosshair in 2D as well as Ortho: it changes nothing on
         // screen there, but switching to Ortho then lands where you were looking.
-        let moving = (resp.dragged() && self.drag == Drag::Cross) || resp.clicked();
+        let moving =
+            !annotating && ((resp.dragged() && self.drag == Drag::Cross) || resp.clicked());
         if moving {
             if let Some(p) = resp.interact_pointer_pos() {
                 let q = plane(p, off);
@@ -892,6 +910,7 @@ impl Doc {
                 ui.painter().hline(rect.x_range(), y, stroke);
             }
         }
+        self.ann_draw(ui, rect, axis, off, scale, resp.hover_pos());
         if scalebar {
             scale_bar(ui, rect, upp, &ustr);
         }
@@ -1302,6 +1321,13 @@ impl Doc {
         }
 
         ui.separator();
+        egui::CollapsingHeader::new(RichText::new("Annotations").strong())
+            .id_salt(("ann", self.id))
+            .show(ui, |ui| {
+                self.ann_ui(ui, ctx, img.extent(0), &unit(&img.unit()));
+            });
+
+        ui.separator();
         ui.label(RichText::new("Channels").strong());
         let nc = self.base.as_ref().map_or(img.channels.len(), |v| v.nc);
         if let Some(im) = &mut self.img {
@@ -1363,6 +1389,727 @@ fn in_plane(axis: usize) -> (usize, usize) {
         0 => (2, 1), // XY: x horizontal, y vertical
         1 => (2, 0), // XZ: x horizontal, z vertical — under XY, sharing its x
         _ => (0, 1), // ZY: z horizontal, y vertical — beside XY, sharing its y
+    }
+}
+
+// =========================================================================
+// Annotations: points and shapes drawn on the slice views.
+//
+// One struct covers every tool. napari splits Points and Shapes into two layers
+// because each layer is one ndarray of fixed width; there is no array here, so
+// there is no reason to split. Nothing is written to the store — marks round-trip
+// through the clipboard as JSON, since there is no settled OME-NGFF geometry
+// layout to conform to.
+// =========================================================================
+
+/// napari's `shape_type` names, so an export drops straight into `add_shapes`.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Kind {
+    Point,
+    Line,
+    Path,
+    Rect,
+    Ellipse,
+    Polygon,
+}
+
+/// The tool palette, in the order `A` cycles through it. `None` is select.
+const TOOLS: [(Option<Kind>, &str, &str); 7] = [
+    (None, ico::CURSOR, "select, move, edit"),
+    (Some(Kind::Point), ico::MAP_PIN, "point: click"),
+    (Some(Kind::Line), ico::LINE_SEGMENT, "line: drag"),
+    (Some(Kind::Rect), ico::RECTANGLE, "rectangle: drag"),
+    (Some(Kind::Ellipse), ico::CIRCLE, "ellipse: drag"),
+    (
+        Some(Kind::Path),
+        ico::SCRIBBLE,
+        "path: click per point, Enter ends",
+    ),
+    (
+        Some(Kind::Polygon),
+        ico::POLYGON,
+        "polygon: click per point, Enter closes",
+    ),
+];
+
+/// Marks cycle through these so two drawn in a row never look alike.
+const ANN_COLS: [Color32; 5] = [AMBER, GREEN, VIOLET, RED, ACCENT];
+
+impl Kind {
+    fn name(self) -> &'static str {
+        match self {
+            Kind::Point => "point",
+            Kind::Line => "line",
+            Kind::Path => "path",
+            Kind::Rect => "rectangle",
+            Kind::Ellipse => "ellipse",
+            Kind::Polygon => "polygon",
+        }
+    }
+    fn from_name(s: &str) -> Option<Kind> {
+        TOOLS
+            .iter()
+            .filter_map(|t| t.0)
+            .find(|k| k.name() == s)
+            .or(if s == "point" {
+                Some(Kind::Point)
+            } else {
+                None
+            })
+    }
+    /// Vertices arrive one click at a time, and the shape ends only when told to.
+    fn freehand(self) -> bool {
+        matches!(self, Kind::Path | Kind::Polygon)
+    }
+}
+
+/// A mark on one image, lying in one slice plane. Vertices are normalised, view
+/// order (z, y, x) — the same order as `Doc::cross`, so the plane axes index it
+/// directly. `axis` is the plane it was drawn on; `v[i][axis]` is that plane.
+struct Ann {
+    kind: Kind,
+    v: Vec<[f32; 3]>,
+    axis: usize,
+    t: usize,
+    text: String,
+    /// Outline colour. Its *alpha* is the fill's, so one picker covers both and an
+    /// unfilled shape is just alpha 0.
+    col: Color32,
+    show: bool,
+}
+
+impl Ann {
+    fn new(kind: Kind, v: Vec<[f32; 3]>, axis: usize, t: usize, n: usize) -> Ann {
+        let c = ANN_COLS[n % ANN_COLS.len()];
+        Ann {
+            kind,
+            v,
+            axis,
+            t,
+            text: String::new(),
+            col: Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 60),
+            show: true,
+        }
+    }
+}
+
+/// Signed doubled area (shoelace). Positive is counter-clockwise in maths axes and
+/// clockwise on screen, which is why `ear_clip` only ever uses its *sign*.
+fn area2(p: &[egui::Pos2]) -> f32 {
+    (0..p.len())
+        .map(|i| {
+            let (a, b) = (p[i], p[(i + 1) % p.len()]);
+            a.x * b.y - b.x * a.y
+        })
+        .sum()
+}
+
+fn cross(a: egui::Pos2, b: egui::Pos2, c: egui::Pos2) -> f32 {
+    (b.x - a.x) * (c.y - a.y) - (b.y - a.y) * (c.x - a.x)
+}
+
+fn in_tri(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2, c: egui::Pos2) -> bool {
+    cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0
+}
+
+/// Triangulates a simple polygon so it can be filled. `Shape::convex_polygon` is only
+/// correct while the polygon is convex, and an outline drawn around a cell usually is
+/// not.
+///
+// ponytail: O(n²) ear clipping, no hole support. Hand-drawn polygons are tens of
+// vertices; reach for a real tessellator only if that stops being true.
+fn ear_clip(p: &[egui::Pos2]) -> Vec<[u32; 3]> {
+    let n = p.len();
+    if n < 3 {
+        return vec![];
+    }
+    let mut idx: Vec<u32> = (0..n as u32).collect();
+    if area2(p) < 0.0 {
+        idx.reverse(); // work in one winding, so a convex corner is always cross > 0
+    }
+    let mut out = Vec::with_capacity(n - 2);
+    while idx.len() > 2 {
+        let m = idx.len();
+        let ear = (0..m).find(|&i| {
+            let (a, b, c) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+            let (pa, pb, pc) = (p[a as usize], p[b as usize], p[c as usize]);
+            cross(pa, pb, pc) > 0.0
+                && !idx
+                    .iter()
+                    .any(|&k| k != a && k != b && k != c && in_tri(p[k as usize], pa, pb, pc))
+        });
+        // no ear left means the outline crosses itself: fill what was found and stop
+        let Some(i) = ear else { break };
+        let m = idx.len();
+        out.push([idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]]);
+        idx.remove(i);
+    }
+    out
+}
+
+/// Even-odd ray crossing. The same test ear clipping implies, and what makes clicking
+/// the middle of a filled region select it.
+fn inside(q: egui::Pos2, p: &[egui::Pos2]) -> bool {
+    let mut hit = false;
+    for i in 0..p.len() {
+        let (a, b) = (p[i], p[(i + p.len() - 1) % p.len()]);
+        if (a.y > q.y) != (b.y > q.y)
+            && q.x < (b.x - a.x) * (q.y - a.y) / (b.y - a.y + f32::EPSILON) + a.x
+        {
+            hit = !hit;
+        }
+    }
+    hit
+}
+
+fn seg_dist(q: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
+    let ab = b - a;
+    let t = if ab.length_sq() < 1e-6 {
+        0.0
+    } else {
+        ((q - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0)
+    };
+    (q - (a + ab * t)).length()
+}
+
+/// An ellipse's bounding box, from the two corners every two-vertex shape stores.
+fn bbox(p: &[egui::Pos2]) -> egui::Rect {
+    egui::Rect::from_two_pos(p[0], p[p.len() - 1])
+}
+
+/// Length or area of a mark in physical units. This is what makes a shape worth more
+/// than a screenshot. `e` is the level-0 extent, in (x, y, z) order.
+fn measure(a: &Ann, e: [f32; 3], unit: &str) -> String {
+    let (ha, va) = in_plane(a.axis);
+    // normalised -> physical, in the two axes this plane shows
+    let p: Vec<[f64; 2]> =
+        a.v.iter()
+            .map(|q| [(q[ha] * e[2 - ha]) as f64, (q[va] * e[2 - va]) as f64])
+            .collect();
+    let len = |p: &[[f64; 2]]| {
+        p.windows(2)
+            .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt())
+            .sum::<f64>()
+    };
+    let span = |p: &[[f64; 2]]| ((p[1][0] - p[0][0]).abs(), (p[1][1] - p[0][1]).abs());
+    let area = |v: f64| format!("{} {unit}²", fmt(v));
+    match a.kind {
+        Kind::Point => String::new(),
+        Kind::Line | Kind::Path => {
+            let (v, u) = rescale(len(&p), unit);
+            format!("{} {u}", fmt(v))
+        }
+        Kind::Rect => {
+            let (w, h) = span(&p);
+            area(w * h)
+        }
+        Kind::Ellipse => {
+            let (w, h) = span(&p);
+            area(std::f64::consts::PI / 4.0 * w * h)
+        }
+        Kind::Polygon => area(
+            (0..p.len())
+                .map(|i| {
+                    let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                    a[0] * b[1] - b[0] * a[1]
+                })
+                .sum::<f64>()
+                .abs()
+                / 2.0,
+        ),
+    }
+}
+
+/// `Color32` stores its channels premultiplied, and a mark's alpha is its fill —
+/// so take the opaque colour, or every exported colour comes out near black.
+fn hex(c: Color32) -> String {
+    let c = c.to_opaque();
+    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
+}
+
+fn unhex(s: &str, alpha: u8) -> Color32 {
+    let s = s.trim_start_matches('#');
+    if s.len() < 6 {
+        return Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
+    }
+    let b = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or(255);
+    Color32::from_rgba_unmultiplied(b(0), b(2), b(4), alpha)
+}
+
+impl Doc {
+    /// Ends the mark being drawn a vertex at a time, dropping it if it never got
+    /// enough vertices to be one.
+    fn finish(&mut self) {
+        let Some(i) = self.draw.take() else { return };
+        let a = &mut self.anns[i];
+        // the second click of a double-click already added a vertex on top of the last
+        if a.v.len() > 2 && a.v[a.v.len() - 1] == a.v[a.v.len() - 2] {
+            a.v.pop();
+        }
+        let need = if a.kind == Kind::Polygon { 3 } else { 2 };
+        if a.v.len() < need {
+            self.anns.remove(i);
+            self.sel = None;
+        }
+    }
+
+    /// Annotation input for one slice viewport. `off`/`scale` are the plane mapping
+    /// `slice` computed; everything here is in normalised view coords (z, y, x).
+    fn ann_input(
+        &mut self,
+        resp: &egui::Response,
+        rect: egui::Rect,
+        axis: usize,
+        off: [f32; 2],
+        scale: [f32; 2],
+    ) {
+        let (ha, va) = in_plane(axis);
+        let (rw, rh) = (rect.width(), rect.height());
+        let (cz, t, dims) = (self.cross[axis], self.t, self.dims().unwrap_or([1; 3]));
+        let sp = |q: &[f32; 3]| {
+            egui::pos2(
+                rect.left() + (q[ha] - off[0]) / scale[0] * rw,
+                rect.top() + (q[va] - off[1]) / scale[1] * rh,
+            )
+        };
+        let on = |a: &Ann| on_plane(a, axis, t, cz, dims);
+        let un = |p: egui::Pos2| {
+            let mut q = [0.0f32; 3];
+            q[axis] = cz;
+            q[ha] = off[0] + (p.x - rect.left()) / rw * scale[0];
+            q[va] = off[1] + (p.y - rect.top()) / rh * scale[1];
+            q
+        };
+        let Some(p) = resp.interact_pointer_pos() else {
+            if resp.drag_stopped() {
+                self.drag = Drag::None;
+            }
+            return;
+        };
+
+        if resp.drag_started() {
+            match self.tool {
+                // a two-corner shape is born the size of nothing and grows with the drag
+                Some(k) if !k.freehand() && k != Kind::Point => {
+                    let q = un(p);
+                    let n = self.anns.len();
+                    self.anns.push(Ann::new(k, vec![q, q], axis, t, n));
+                    self.sel = Some(n);
+                    self.drag = Drag::Ann(n, Some(1));
+                }
+                None => {
+                    if let Some((i, v)) = pick(&self.anns, p, &sp, &on) {
+                        self.sel = Some(i);
+                        self.drag = Drag::Ann(i, v);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let (Drag::Ann(i, v), true) = (self.drag, resp.dragged()) {
+            let q = un(p);
+            let d = resp.drag_delta();
+            if let Some(a) = self.anns.get_mut(i) {
+                match v {
+                    Some(k) => {
+                        if let Some(x) = a.v.get_mut(k) {
+                            x[ha] = q[ha];
+                            x[va] = q[va];
+                        }
+                    }
+                    None => {
+                        for x in &mut a.v {
+                            x[ha] += d.x / rw * scale[0];
+                            x[va] += d.y / rh * scale[1];
+                        }
+                    }
+                }
+            }
+        }
+        if resp.drag_stopped() {
+            // a tool click that never moved leaves a zero-size shape behind
+            if let Drag::Ann(i, _) = self.drag {
+                if self
+                    .anns
+                    .get(i)
+                    .is_some_and(|a| a.v.len() == 2 && (sp(&a.v[0]) - sp(&a.v[1])).length() < 3.0)
+                {
+                    self.anns.remove(i);
+                    self.sel = None;
+                }
+            }
+            self.drag = Drag::None;
+        }
+
+        let Some(k) = self.tool else { return };
+        if resp.double_clicked() {
+            self.finish();
+        } else if resp.clicked() {
+            let q = un(p);
+            match self.draw {
+                Some(i) => self.anns[i].v.push(q),
+                None => {
+                    let n = self.anns.len();
+                    if k == Kind::Point || k.freehand() {
+                        self.anns.push(Ann::new(k, vec![q], axis, t, n));
+                        self.sel = Some(n);
+                        self.draw = k.freehand().then_some(n);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Paints the marks of one slice viewport, fill first and outline over it, plus
+    /// square handles on the selected one.
+    fn ann_draw(
+        &self,
+        ui: &egui::Ui,
+        rect: egui::Rect,
+        axis: usize,
+        off: [f32; 2],
+        scale: [f32; 2],
+        hover: Option<egui::Pos2>,
+    ) {
+        let (ha, va) = in_plane(axis);
+        let (rw, rh) = (rect.width(), rect.height());
+        let (cz, t, dims) = (self.cross[axis], self.t, self.dims().unwrap_or([1; 3]));
+        let sp = |q: &[f32; 3]| {
+            egui::pos2(
+                rect.left() + (q[ha] - off[0]) / scale[0] * rw,
+                rect.top() + (q[va] - off[1]) / scale[1] * rh,
+            )
+        };
+        let paint = ui.painter().with_clip_rect(rect);
+        for (i, a) in self.anns.iter().enumerate() {
+            if !on_plane(a, axis, t, cz, dims) {
+                continue;
+            }
+            let sel = self.sel == Some(i);
+            let mut p: Vec<egui::Pos2> = a.v.iter().map(&sp).collect();
+            // the vertex the cursor would place next, so a polygon shows where it is going
+            if self.draw == Some(i) {
+                if let Some(h) = hover {
+                    p.push(h);
+                }
+            }
+            let line = a.col.to_opaque();
+            let stroke = egui::Stroke::new(if sel { 2.5_f32 } else { 1.5 }, line);
+            match a.kind {
+                Kind::Point => {
+                    paint.circle(p[0], 5.0, a.col, stroke);
+                }
+                Kind::Line => {
+                    paint.line_segment([p[0], p[p.len() - 1]], stroke);
+                }
+                Kind::Path => {
+                    paint.add(egui::Shape::line(p.clone(), stroke));
+                }
+                Kind::Rect => {
+                    paint.rect(bbox(&p), 0.0, a.col, stroke, egui::StrokeKind::Inside);
+                }
+                Kind::Ellipse => {
+                    let r = bbox(&p);
+                    paint.add(egui::Shape::ellipse_filled(
+                        r.center(),
+                        r.size() / 2.0,
+                        a.col,
+                    ));
+                    paint.add(egui::Shape::ellipse_stroke(
+                        r.center(),
+                        r.size() / 2.0,
+                        stroke,
+                    ));
+                }
+                Kind::Polygon => {
+                    let mut mesh = egui::Mesh::default();
+                    for &v in &p {
+                        mesh.colored_vertex(v, a.col);
+                    }
+                    for [x, y, z] in ear_clip(&p) {
+                        mesh.add_triangle(x, y, z);
+                    }
+                    paint.add(egui::Shape::mesh(mesh));
+                    paint.add(egui::Shape::closed_line(p.clone(), stroke));
+                }
+            }
+            if sel {
+                for &v in &p {
+                    paint.rect_filled(egui::Rect::from_center_size(v, Vec2::splat(6.0)), 0.0, line);
+                }
+            }
+            if !a.text.is_empty() {
+                paint.text(
+                    p[0] + Vec2::new(8.0, -8.0),
+                    egui::Align2::LEFT_BOTTOM,
+                    &a.text,
+                    egui::FontId::proportional(12.0),
+                    line,
+                );
+            }
+        }
+    }
+
+    /// The annotations half of the sidebar: the tool palette, then one row per mark.
+    fn ann_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, e: [f32; 3], unit: &str) {
+        ui.horizontal(|ui| {
+            for (k, glyph, tip) in TOOLS {
+                let sel = self.tool == k;
+                if ui
+                    .selectable_label(sel, iconed(glyph, on(sel, ACCENT), ""))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    self.finish();
+                    self.tool = if sel { None } else { k };
+                }
+            }
+        });
+        if self.anns.is_empty() {
+            ui.label(
+                RichText::new("Draw on a slice view. Esc returns to select.")
+                    .small()
+                    .color(Color32::from_gray(140)),
+            );
+            return;
+        }
+        let mut kill = None;
+        let mut jump = None;
+        for (i, a) in self.anns.iter_mut().enumerate() {
+            ui.horizontal(|ui| {
+                ui.color_edit_button_srgba(&mut a.col)
+                    .on_hover_text("Outline colour; its alpha is the fill");
+                let eye = if a.show { ico::EYE } else { ico::EYE_SLASH };
+                if ui
+                    .selectable_label(a.show, iconed(eye, on(a.show, ACCENT), ""))
+                    .clicked()
+                {
+                    a.show = !a.show;
+                }
+                if ui
+                    .selectable_label(self.sel == Some(i), a.kind.name())
+                    .on_hover_text("Go to this mark")
+                    .clicked()
+                {
+                    jump = Some(i);
+                }
+                // the trash goes before the label, or the label's width pushes it
+                // off the edge of the panel
+                if ui
+                    .selectable_label(false, iconed(ico::TRASH, RED, ""))
+                    .clicked()
+                {
+                    kill = Some(i);
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut a.text)
+                        .desired_width(ui.available_width())
+                        .hint_text("label"),
+                );
+            });
+            let m = measure(a, e, unit);
+            if !m.is_empty() {
+                ui.label(
+                    RichText::new(format!("   {m}"))
+                        .small()
+                        .color(Color32::from_gray(150)),
+                );
+            }
+        }
+        if let Some(i) = jump {
+            self.sel = Some(i);
+            let a = &self.anns[i];
+            (self.cross, self.t) = (a.v[0], a.t);
+        }
+        if let Some(i) = kill {
+            self.anns.remove(i);
+            self.sel = None;
+            self.draw = None;
+        }
+        ui.horizontal(|ui| {
+            if ui
+                .button(iconed(ico::COPY, ACCENT, "Copy"))
+                .on_hover_text("Level-0 (t, z, y, x) pixels, as napari add_shapes / add_points")
+                .clicked()
+            {
+                ctx.copy_text(export(&self.anns, self.dims().unwrap_or([1; 3])));
+            }
+            if ui.button(iconed(ico::TRASH, RED, "Clear")).clicked() {
+                self.anns.clear();
+                self.sel = None;
+                self.draw = None;
+            }
+        });
+        ui.label(
+            RichText::new("Paste a copied document anywhere to load it back.")
+                .small()
+                .color(Color32::from_gray(140)),
+        );
+    }
+}
+
+/// Marks as level-0 pixel coordinates in (t, z, y, x), spelled napari's way:
+///
+/// ```python
+/// viewer.add_shapes(d["shapes"], shape_type=d["shape_types"])
+/// viewer.add_points(d["points"])
+/// ```
+fn export(anns: &[Ann], dims: [usize; 3]) -> String {
+    // napari puts pixel *centres* on integers, so a normalised coordinate loses the
+    // half. The plane axis is snapped to its slice — a mark has to land on one to be
+    // drawn, and coming back half a voxel out would take it off its own plane.
+    let px = |a: &Ann, q: &[f32; 3]| {
+        let c = |view: usize, n: usize| {
+            let v = q[view] * n as f32 - 0.5;
+            if view == a.axis {
+                v.round()
+            } else {
+                v
+            }
+        };
+        serde_json::json!([a.t, c(0, dims[2]), c(1, dims[1]), c(2, dims[0])])
+    };
+    let (mut pts, mut pm) = (vec![], vec![]);
+    let (mut shp, mut ty, mut sm) = (vec![], vec![], vec![]);
+    for a in anns {
+        let meta = serde_json::json!({
+            "axis": a.axis, "text": a.text, "color": hex(a.col), "fill": a.col.a(),
+        });
+        if a.kind == Kind::Point {
+            pts.push(px(a, &a.v[0]));
+            pm.push(meta);
+        } else {
+            shp.push(serde_json::Value::Array(
+                a.v.iter().map(|q| px(a, q)).collect(),
+            ));
+            ty.push(serde_json::json!(a.kind.name()));
+            sm.push(meta);
+        }
+    }
+    serde_json::json!({
+        "points": pts, "point_meta": pm,
+        "shapes": shp, "shape_types": ty, "shape_meta": sm,
+    })
+    .to_string()
+}
+
+/// The inverse of `export`. Returns how many marks were read, so a paste that is
+/// not an annotation document can fall through to the URL branch.
+fn import(anns: &mut Vec<Ann>, j: &serde_json::Value, dims: [usize; 3]) -> usize {
+    let n0 = anns.len();
+    let norm = |row: &serde_json::Value| -> Option<(usize, [f32; 3])> {
+        let r = row.as_array()?;
+        let f = |i: usize| r.get(i)?.as_f64().map(|v| v as f32);
+        // (t, z, y, x) in level-0 pixels, centres on integers; dims is (x, y, z)
+        let v = [
+            (f(1)? + 0.5) / dims[2] as f32,
+            (f(2)? + 0.5) / dims[1] as f32,
+            (f(3)? + 0.5) / dims[0] as f32,
+        ];
+        Some((f(0)? as usize, v))
+    };
+    let mut take = |kind: Kind, rows: &serde_json::Value, meta: Option<&serde_json::Value>| {
+        let m = meta.and_then(|m| m.as_object());
+        let g = |k: &str| m.and_then(|m| m.get(k));
+        let axis = g("axis").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
+        let alpha = g("fill").and_then(|v| v.as_u64()).unwrap_or(60) as u8;
+        let col = unhex(
+            g("color").and_then(|v| v.as_str()).unwrap_or("#ffffff"),
+            alpha,
+        );
+        let Some(rows) = rows.as_array() else { return };
+        let v: Vec<[f32; 3]> = rows.iter().filter_map(&norm).map(|x| x.1).collect();
+        let t = rows.first().and_then(&norm).map_or(0, |x| x.0);
+        if v.is_empty() {
+            return;
+        }
+        anns.push(Ann {
+            kind,
+            v,
+            axis: axis.min(2),
+            t,
+            text: g("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
+            col,
+            show: true,
+        });
+    };
+    if let Some(pts) = j.get("points").and_then(|v| v.as_array()) {
+        for (i, row) in pts.iter().enumerate() {
+            take(
+                Kind::Point,
+                &serde_json::Value::Array(vec![row.clone()]),
+                j.get("point_meta").and_then(|m| m.get(i)),
+            );
+        }
+    }
+    if let Some(sh) = j.get("shapes").and_then(|v| v.as_array()) {
+        for (i, rows) in sh.iter().enumerate() {
+            let k = j
+                .get("shape_types")
+                .and_then(|t| t.get(i))
+                .and_then(|t| t.as_str())
+                .and_then(Kind::from_name)
+                .unwrap_or(Kind::Polygon);
+            take(k, rows, j.get("shape_meta").and_then(|m| m.get(i)));
+        }
+    }
+    anns.len() - n0
+}
+
+/// The mark under a screen point: the nearest vertex within 10 px wins, then the
+/// topmost body containing it. `sp` maps a vertex to the screen, `on` says which
+/// marks this viewport is showing.
+fn pick(
+    anns: &[Ann],
+    q: egui::Pos2,
+    sp: &impl Fn(&[f32; 3]) -> egui::Pos2,
+    on: &impl Fn(&Ann) -> bool,
+) -> Option<(usize, Option<usize>)> {
+    let mut best: Option<(f32, usize, usize)> = None;
+    for (i, a) in anns.iter().enumerate().filter(|(_, a)| on(a)) {
+        for (k, v) in a.v.iter().enumerate() {
+            let d = (sp(v) - q).length();
+            if d < 10.0 && best.is_none_or(|(b, _, _)| d < b) {
+                best = Some((d, i, k));
+            }
+        }
+    }
+    if let Some((_, i, k)) = best {
+        return Some((i, Some(k)));
+    }
+    anns.iter()
+        .enumerate()
+        .rev()
+        .find(|(_, a)| on(a) && body(a.kind, &a.v.iter().map(sp).collect::<Vec<_>>(), q))
+        .map(|(i, _)| (i, None))
+}
+
+/// Is this mark the one on screen: drawn on this plane axis, at this timepoint, and
+/// within half a level-0 voxel of the slice showing. `dims` is (x, y, z) and view
+/// order is its reverse — get the `2 - axis` wrong and marks either all show or none
+/// do.
+fn on_plane(a: &Ann, axis: usize, t: usize, cross: f32, dims: [usize; 3]) -> bool {
+    a.show
+        && a.axis == axis
+        && a.t == t
+        && (a.v[0][axis] - cross).abs() < 0.5 / dims[2 - axis].max(1) as f32
+}
+
+/// Is a screen point on the body of a mark? A filled region counts as its inside; a
+/// line or a path, which have no inside, count as within a few pixels of themselves.
+fn body(kind: Kind, p: &[egui::Pos2], q: egui::Pos2) -> bool {
+    match kind {
+        Kind::Point => (p[0] - q).length() <= 8.0,
+        Kind::Line | Kind::Path => p.windows(2).any(|w| seg_dist(q, w[0], w[1]) <= 6.0),
+        Kind::Rect => bbox(p).contains(q),
+        Kind::Ellipse => {
+            let r = bbox(p);
+            let (c, h) = (r.center(), r.size() / 2.0);
+            ((q.x - c.x) / h.x.abs().max(1e-3)).powi(2)
+                + ((q.y - c.y) / h.y.abs().max(1e-3)).powi(2)
+                <= 1.0
+        }
+        Kind::Polygon => inside(q, p),
     }
 }
 
@@ -1582,7 +2329,7 @@ impl App {
     /// The keyboard vocabulary, in a window like Dev's. Everything here is also in
     /// `App::keys` — if the two disagree, `keys` is the one that is right.
     fn help_panel(&mut self, ctx: &egui::Context) {
-        const KEYS: [(&str, &str); 12] = [
+        const KEYS: [(&str, &str); 16] = [
             ("Shift + wheel", "z, one plane at a time"),
             ("Ctrl / Alt + wheel", "t, one timepoint at a time"),
             ("↑  .  /  ↓  ,", "z one plane forward / back"),
@@ -1594,7 +2341,14 @@ impl App {
             ("wheel", "zoom, around the cursor"),
             ("drag", "pan — or orbit in 3D, or the crosshair in Ortho"),
             ("click / double-click", "set the crosshair / fit"),
-            ("Ctrl + V", "open the store URL on the clipboard"),
+            (
+                "Ctrl + V",
+                "open the store URL on the clipboard, or paste annotations",
+            ),
+            ("A", "next annotation tool"),
+            ("Enter", "close the shape being drawn"),
+            ("Esc", "back to select; cancel a half-drawn shape"),
+            ("Del / Backspace", "delete the selected annotation"),
         ];
         let mut open = self.help;
         egui::Window::new(iconed(ico::KEYBOARD, ACCENT, "  Help"))
@@ -1979,6 +2733,20 @@ impl App {
             // a local path is a store natively; the web clipboard only ever carries
             // text, and a folder there needs the picker
             let path = cfg!(not(target_arch = "wasm32")) && t.starts_with(['/', '.', '~']);
+            // a copied annotation document loads into the active image
+            if let Some(d) = self
+                .docs
+                .get_mut(self.active)
+                .filter(|_| !ctx.wants_keyboard_input())
+            {
+                if let (Ok(j), Some(dims)) =
+                    (serde_json::from_str::<serde_json::Value>(t), d.dims())
+                {
+                    if import(&mut d.anns, &j, dims) > 0 {
+                        return;
+                    }
+                }
+            }
             if (t.starts_with("http") || path) && !t.contains('\n') && !ctx.wants_keyboard_input() {
                 self.url = t.to_string();
                 self.open(local_or_http(t), ctx);
@@ -1993,7 +2761,7 @@ impl App {
             return;
         }
         use egui::Key::*;
-        let (dz, dt, space, mode, fit) = ctx.input(|i| {
+        let (dz, dt, space, mode, fit, ann) = ctx.input(|i| {
             let p = |k| i.key_pressed(k) as i32;
             (
                 p(ArrowUp) + p(Period) - p(ArrowDown) - p(Comma),
@@ -2004,6 +2772,12 @@ impl App {
                     .position(|&k| i.key_pressed(k))
                     .map(|j| [Mode::Two, Mode::Ortho, Mode::Three][j]),
                 i.key_pressed(F),
+                (
+                    i.key_pressed(A),
+                    i.key_pressed(Escape),
+                    i.key_pressed(Delete) || i.key_pressed(Backspace),
+                    i.key_pressed(Enter),
+                ),
             )
         });
         // Tab is egui's focus key: take the event away from it, or a second press
@@ -2029,6 +2803,31 @@ impl App {
         }
         if fit {
             d.fit();
+        }
+        let (cycle, esc, del, enter) = ann;
+        if cycle {
+            let i = TOOLS.iter().position(|t| t.0 == d.tool).unwrap_or(0);
+            d.finish();
+            d.tool = TOOLS[(i + 1) % TOOLS.len()].0;
+        }
+        if enter {
+            d.finish();
+        }
+        if esc {
+            // a half-drawn mark goes with the tool: Esc is the way out of both
+            if let Some(i) = d.draw.take() {
+                d.anns.remove(i);
+            }
+            d.tool = None;
+            d.sel = None;
+        }
+        if del {
+            if let Some(i) = d.sel.take() {
+                if i < d.anns.len() {
+                    d.anns.remove(i);
+                }
+                d.draw = None;
+            }
         }
     }
 
@@ -2545,5 +3344,144 @@ mod tests {
         // a flat histogram over a shifted range maps back onto that range
         let (lo, hi) = percentiles(&[100; 64], -10.0, 10.0);
         assert!(lo < -9.0 && hi > 9.0, "{lo}..{hi}");
+    }
+
+    fn ann(kind: Kind, v: Vec<[f32; 3]>, axis: usize) -> Ann {
+        Ann::new(kind, v, axis, 0, 0)
+    }
+
+    /// The three things a wrong annotation fails silently at: showing a mark on the
+    /// wrong plane, picking the wrong thing under the cursor, and a fill that does not
+    /// cover the shape it belongs to.
+    #[test]
+    fn annotations_land_where_they_were_drawn() {
+        // --- 1. plane visibility, with the (x, y, z) vs (z, y, x) order trap in it.
+        // 100 z planes, 10 x columns: half a voxel is 0.005 in z and 0.05 in x.
+        let dims = [10, 40, 100]; // (x, y, z)
+        let a = ann(Kind::Point, vec![[0.500, 0.5, 0.5]], 0);
+        assert!(on_plane(&a, 0, 0, 0.502, dims), "same z plane");
+        assert!(!on_plane(&a, 0, 0, 0.52, dims), "two z planes away");
+        assert!(
+            !on_plane(&a, 1, 0, 0.500, dims),
+            "drawn on XY, asked about XZ"
+        );
+        assert!(!on_plane(&a, 0, 1, 0.500, dims), "another timepoint");
+        // the x-normal view indexes the same coordinate against 10 columns, not 100:
+        // read dims the wrong way round and this one disappears
+        let b = ann(Kind::Point, vec![[0.5, 0.5, 0.500]], 2);
+        assert!(on_plane(&b, 2, 0, 0.53, dims), "still the same x column");
+
+        // --- 2. hit testing: the nearest vertex beats a nearer edge, and the inside
+        // of a filled region beats neither.
+        let pos = |x: f32, y: f32| egui::pos2(x, y);
+        let sq = [
+            pos(0.0, 0.0),
+            pos(100.0, 0.0),
+            pos(100.0, 100.0),
+            pos(0.0, 100.0),
+        ];
+        assert!(
+            body(Kind::Polygon, &sq, pos(50.0, 50.0)),
+            "middle of the fill"
+        );
+        assert!(!body(Kind::Polygon, &sq, pos(150.0, 50.0)), "outside");
+        assert!(body(Kind::Rect, &[sq[0], sq[2]], pos(3.0, 90.0)));
+        assert!(
+            !body(Kind::Ellipse, &[sq[0], sq[2]], pos(3.0, 3.0)),
+            "corner is outside"
+        );
+        assert!(
+            body(Kind::Line, &[sq[0], sq[2]], pos(51.0, 49.0)),
+            "on the line"
+        );
+
+        let anns = vec![ann(
+            Kind::Polygon,
+            vec![
+                [0.5, 0.0, 0.0],
+                [0.5, 0.0, 1.0],
+                [0.5, 1.0, 1.0],
+                [0.5, 1.0, 0.0],
+            ],
+            0,
+        )];
+        // XY: x horizontal, y vertical, over a 100 px viewport
+        let sp = |q: &[f32; 3]| pos(q[2] * 100.0, q[1] * 100.0);
+        let on = |_: &Ann| true;
+        assert_eq!(
+            pick(&anns, pos(97.0, 97.0), &sp, &on),
+            Some((0, Some(2))),
+            "the near vertex"
+        );
+        assert_eq!(
+            pick(&anns, pos(50.0, 50.0), &sp, &on),
+            Some((0, None)),
+            "the body"
+        );
+        assert_eq!(pick(&anns, pos(150.0, 50.0), &sp, &on), None);
+
+        // --- 3. ear clipping covers a concave polygon exactly once: the triangles'
+        // total area is the shoelace area, no more (overlap) and no less (a hole).
+        let c = [
+            pos(0.0, 0.0),
+            pos(100.0, 0.0),
+            pos(100.0, 100.0),
+            pos(50.0, 40.0),
+            pos(0.0, 100.0),
+        ];
+        let tris = ear_clip(&c);
+        assert_eq!(tris.len(), c.len() - 2, "one triangle per ear");
+        let total: f32 = tris
+            .iter()
+            .map(|&[i, j, k]| cross(c[i as usize], c[j as usize], c[k as usize]).abs() / 2.0)
+            .sum();
+        assert!(
+            (total - area2(&c).abs() / 2.0).abs() < 1e-2,
+            "{total} vs {}",
+            area2(&c).abs() / 2.0
+        );
+    }
+
+    /// A copied document read back is the same marks, in the same planes.
+    #[test]
+    fn annotations_round_trip_through_json() {
+        let dims = [100, 100, 100]; // (x, y, z)
+        let mut src = vec![
+            ann(Kind::Point, vec![[0.25, 0.5, 0.75]], 0),
+            ann(Kind::Rect, vec![[0.5, 0.1, 0.2], [0.5, 0.3, 0.4]], 0),
+        ];
+        src[1].text = "cell".into();
+        let j: serde_json::Value = serde_json::from_str(&export(&src, dims)).unwrap();
+        assert_eq!(j["shape_types"][0], "rectangle");
+        // level-0 pixels, in (t, z, y, x)
+        assert_eq!(j["points"][0], serde_json::json!([0, 25.0, 49.5, 74.5]));
+
+        let mut back = vec![];
+        assert_eq!(import(&mut back, &j, dims), 2);
+        // a mark that comes back off its own plane is a mark that never draws
+        for (a, b) in src.iter().zip(&back) {
+            assert!(
+                on_plane(b, a.axis, a.t, a.v[0][a.axis], dims),
+                "{:?} left its plane: {} -> {}",
+                a.kind,
+                a.v[0][a.axis],
+                b.v[0][a.axis],
+            );
+        }
+        assert_eq!(back[1].text, "cell");
+        // the stored channels are premultiplied, so a colour that survives the trip
+        // is a colour both halves of it agreed on
+        assert_eq!(hex(back[1].col), hex(src[1].col));
+        assert_eq!(back[1].col.a(), src[1].col.a());
+        for (a, b) in src.iter().zip(&back) {
+            assert_eq!(a.kind, b.kind);
+            assert_eq!(a.axis, b.axis);
+            for (p, q) in a.v.iter().zip(&b.v) {
+                assert!(
+                    p.iter().zip(q).all(|(x, y)| (x - y).abs() < 0.01),
+                    "{p:?} {q:?}"
+                );
+            }
+        }
     }
 }
