@@ -1579,35 +1579,33 @@ fn bbox(p: &[egui::Pos2]) -> egui::Rect {
 
 /// Length or area of a mark in physical units. This is what makes a shape worth more
 /// than a screenshot. `e` is the level-0 extent, in (x, y, z) order.
-fn measure(a: &Ann, e: [f32; 3], unit: &str) -> String {
+/// How big a mark is: the length of a line or path, the area of a region, and
+/// `None` for a point, which is neither. In `unit`s, and `true` means it is a length.
+fn size_of(a: &Ann, e: [f32; 3]) -> Option<(f64, bool)> {
     let (ha, va) = in_plane(a.axis);
     // normalised -> physical, in the two axes this plane shows
     let p: Vec<[f64; 2]> =
         a.v.iter()
             .map(|q| [(q[ha] * e[2 - ha]) as f64, (q[va] * e[2 - va]) as f64])
             .collect();
-    let len = |p: &[[f64; 2]]| {
-        p.windows(2)
-            .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt())
-            .sum::<f64>()
-    };
     let span = |p: &[[f64; 2]]| ((p[1][0] - p[0][0]).abs(), (p[1][1] - p[0][1]).abs());
-    let area = |v: f64| format!("{} {unit}²", fmt(v));
     match a.kind {
-        Kind::Point => String::new(),
-        Kind::Line | Kind::Path => {
-            let (v, u) = rescale(len(&p), unit);
-            format!("{} {u}", fmt(v))
-        }
+        Kind::Point => None,
+        Kind::Line | Kind::Path => Some((
+            p.windows(2)
+                .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt())
+                .sum(),
+            true,
+        )),
         Kind::Rect => {
             let (w, h) = span(&p);
-            area(w * h)
+            Some((w * h, false))
         }
         Kind::Ellipse => {
             let (w, h) = span(&p);
-            area(std::f64::consts::PI / 4.0 * w * h)
+            Some((std::f64::consts::PI / 4.0 * w * h, false))
         }
-        Kind::Polygon => area(
+        Kind::Polygon => Some((
             (0..p.len())
                 .map(|i| {
                     let (a, b) = (p[i], p[(i + 1) % p.len()]);
@@ -1616,7 +1614,21 @@ fn measure(a: &Ann, e: [f32; 3], unit: &str) -> String {
                 .sum::<f64>()
                 .abs()
                 / 2.0,
-        ),
+            false,
+        )),
+    }
+}
+
+/// The same number for the sidebar, where a length may climb the metric ladder but an
+/// area stays in the image's own unit.
+fn measure(a: &Ann, e: [f32; 3], unit: &str) -> String {
+    match size_of(a, e) {
+        None => String::new(),
+        Some((v, true)) => {
+            let (v, u) = rescale(v, unit);
+            format!("{} {u}", fmt(v))
+        }
+        Some((v, false)) => format!("{} {unit}²", fmt(v)),
     }
 }
 
@@ -1974,8 +1986,28 @@ impl Doc {
 /// physical unit gets nulls in the micron columns rather than a made-up number.
 fn export(anns: &[Ann], dims: [usize; 3], vox: [f32; 3], unit: &str) -> String {
     let um = um_per(unit);
+    // `Image::extent`, from the two things already here
+    let e = [
+        dims[0] as f32 * vox[2],
+        dims[1] as f32 * vox[1],
+        dims[2] as f32 * vox[0],
+    ];
     let mut rows = vec![];
     for (id, a) in anns.iter().enumerate() {
+        // one size per mark, repeated on its rows: a length in µm, an area in µm²,
+        // and an area is two factors of the conversion, not one
+        let (size, size_unit) = match size_of(a, e) {
+            None => (serde_json::Value::Null, serde_json::Value::Null),
+            Some((v, len)) => {
+                let (v, u) = match um {
+                    Some(f) if len => (v * f, "µm".to_string()),
+                    Some(f) => (v * f * f, "µm²".to_string()),
+                    None if len => (v, unit.to_string()),
+                    None => (v, format!("{unit}²")),
+                };
+                (serde_json::json!(v), serde_json::json!(u))
+            }
+        };
         for (n, q) in a.v.iter().enumerate() {
             // napari puts pixel *centres* on integers, so a normalised coordinate
             // loses the half. The plane axis is snapped to its slice — a mark has to
@@ -2002,6 +2034,7 @@ fn export(anns: &[Ann], dims: [usize; 3], vox: [f32; 3], unit: &str) -> String {
                 "t": a.t,
                 "z": z, "y": y, "x": x,
                 "z_um": phys(z, 0), "y_um": phys(y, 1), "x_um": phys(x, 2),
+                "size": size, "size_unit": size_unit,
             }));
         }
     }
@@ -3487,13 +3520,41 @@ mod tests {
         );
         // and the same point in microns, per dimension
         assert_eq!(j[0]["z_um"], serde_json::json!(25.0 * 0.5));
-        assert!((j[0]["y_um"].as_f64().unwrap() - 49.5 * 0.36).abs() < 1e-5, "{}", j[0]["y_um"]);
+        assert!(
+            (j[0]["y_um"].as_f64().unwrap() - 49.5 * 0.36).abs() < 1e-5,
+            "{}",
+            j[0]["y_um"]
+        );
         // a nanometre store is converted, and one with no physical unit says so
         let nm: serde_json::Value =
             serde_json::from_str(&export(&src, dims, [1000.0, 1.0, 1.0], "nm")).unwrap();
         assert_eq!(nm[0]["z_um"], serde_json::json!(25.0));
         let px: serde_json::Value = serde_json::from_str(&export(&src, dims, vox, "px")).unwrap();
         assert!(px[0]["z_um"].is_null(), "no unit, no micron");
+
+        // the size rides along on every row of its mark. The rectangle spans 0.2 of
+        // 100 voxels in each of y and x — 20 by 20 voxels, at 0.36 µm each.
+        assert!(
+            j[0]["size"].is_null(),
+            "a point is neither a length nor an area"
+        );
+        let area = 20.0 * 0.36f64 * 20.0 * 0.36;
+        for r in [&j[1], &j[2]] {
+            assert!(
+                (r["size"].as_f64().unwrap() - area).abs() < 1e-3,
+                "{}",
+                r["size"]
+            );
+            assert_eq!(r["size_unit"], "µm²");
+        }
+        // an area is two factors of the conversion, not one
+        assert!(
+            (nm[1]["size"].as_f64().unwrap() - 20.0 * 20.0 * 1e-6).abs() < 1e-9,
+            "{}",
+            nm[1]["size"]
+        );
+        // and with no unit it is still a real number, counted in pixels
+        assert_eq!(px[1]["size_unit"], "px²");
 
         let mut back = vec![];
         assert_eq!(import(&mut back, &j, dims), 2);

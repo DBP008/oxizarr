@@ -368,11 +368,11 @@ middle of a filled region select it.
 the level-0 pixel index and the physical position of every dimension, so the clipboard
 is a table rather than a document:
 
-| id | shape_type | vertex | axis | label | color | fill | t | z | y | x | z_um | y_um | x_um |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0 | rectangle | 0 | 0 | | #e1aa55 | 60 | 0 | 118 | 89.37 | 85.94 | 59.02 | 32.21 | 30.97 |
-| 0 | rectangle | 1 | 0 | | #e1aa55 | 60 | 0 | 118 | 132.24 | 143.10 | 59.02 | 47.66 | 51.57 |
-| 1 | point | 0 | 0 | | #77c488 | 60 | 0 | 118 | 179.87 | 174.85 | 59.02 | 64.82 | 63.02 |
+| id | shape_type | vertex | axis | label | color | fill | t | z | y | x | z_um | y_um | x_um | size | size_unit |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | rectangle | 0 | 0 | | #e1aa55 | 60 | 0 | 118 | 89.37 | 85.94 | 59.02 | 32.21 | 30.97 | 318.27 | µm² |
+| 0 | rectangle | 1 | 0 | | #e1aa55 | 60 | 0 | 118 | 132.24 | 143.10 | 59.02 | 47.66 | 51.57 | 318.27 | µm² |
+| 1 | point | 0 | 0 | | #77c488 | 60 | 0 | 118 | 179.87 | 174.85 | 59.02 | 64.82 | 63.02 | | |
 
 ```python
 df = pd.DataFrame(json.loads(text))
@@ -384,7 +384,12 @@ viewer.add_points(df[df.shape_type == "point"][list("tzyx")].values)
 
 Rows sharing an `id` are one mark, in vertex order — that is all `import` needs, and a
 row with no `id` is a mark of its own. The per-mark columns (`shape_type`, `label`,
-`color`) repeat on every row, which is what makes it a dataframe and not a document.
+`color`, `size`) repeat on every row, which is what makes it a dataframe and not a
+document. `size` is `size_of`: the length of a line or path, the area of a region, and
+null for a point, which is neither — the same number the sidebar shows, except that the
+sidebar lets a length climb the metric ladder and a column may not. An area takes the
+micron conversion **twice**, so a nanometre store's µm² are not out by a factor of a
+thousand.
 The micron columns are output only; the pixel index is the coordinate, and `z_um` is
 `z * voxel_z` converted through `LADDER` (`um_per`). A store that declares no physical
 unit measures in pixels and gets **nulls** there rather than a made-up number.
