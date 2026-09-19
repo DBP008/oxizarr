@@ -364,13 +364,30 @@ not, so a polygon is triangulated by ear clipping into a `Mesh`. The point-in-tr
 and winding tests that needs give `inside()` for free, which is what makes clicking the
 middle of a filled region select it.
 
-**Round-trip, napari first.** `export` writes level-0 pixels in (t, z, y, x) with
-`shape_type` spelled napari's way, so the JSON is a one-liner on the other side:
+**Round-trip, as a dataframe.** `export` writes **one row per vertex**, carrying both
+the level-0 pixel index and the physical position of every dimension, so the clipboard
+is a table rather than a document:
+
+| id | shape_type | vertex | axis | label | color | fill | t | z | y | x | z_um | y_um | x_um |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | rectangle | 0 | 0 | | #e1aa55 | 60 | 0 | 118 | 89.37 | 85.94 | 59.02 | 32.21 | 30.97 |
+| 0 | rectangle | 1 | 0 | | #e1aa55 | 60 | 0 | 118 | 132.24 | 143.10 | 59.02 | 47.66 | 51.57 |
+| 1 | point | 0 | 0 | | #77c488 | 60 | 0 | 118 | 179.87 | 174.85 | 59.02 | 64.82 | 63.02 |
 
 ```python
-viewer.add_shapes(d["shapes"], shape_type=d["shape_types"])
-viewer.add_points(d["points"])
+df = pd.DataFrame(json.loads(text))
+g = df[df.shape_type != "point"].groupby("id", sort=False)
+viewer.add_shapes([d[list("tzyx")].values for _, d in g],
+                  shape_type=[d.shape_type.iloc[0] for _, d in g])
+viewer.add_points(df[df.shape_type == "point"][list("tzyx")].values)
 ```
+
+Rows sharing an `id` are one mark, in vertex order — that is all `import` needs, and a
+row with no `id` is a mark of its own. The per-mark columns (`shape_type`, `label`,
+`color`) repeat on every row, which is what makes it a dataframe and not a document.
+The micron columns are output only; the pixel index is the coordinate, and `z_um` is
+`z * voxel_z` converted through `LADDER` (`um_per`). A store that declares no physical
+unit measures in pixels and gets **nulls** there rather than a made-up number.
 
 napari puts pixel *centres* on integers, so a normalised coordinate loses a half on the
 way out and gains it back on the way in. The **plane axis is snapped** to its slice and
@@ -557,7 +574,7 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | `ngff::roi_matches_the_full_read` | a streamed tile equals the same window of a full read |
 | `ngff::timepoint_picks_its_own_plane` | *(`#[ignore]`d, network)* `t` on a real tczyx store: two timepoints differ, and a tile matches the full read at that `t` |
 | `app::annotations_land_where_they_were_drawn` | plane visibility with the `2 - axis` trap in it, the hit test picking a vertex over an edge and a fill over neither, and ear clipping covering a concave polygon exactly once |
-| `app::annotations_round_trip_through_json` | an exported document reads back as the same marks, in the same planes and colours |
+| `app::annotations_round_trip_through_json` | an exported table reads back as the same marks, in the same planes and colours, and its micron columns follow the voxel size — nulls when the store declares no unit |
 | `ngff::place_lands_every_voxel_where_the_full_array_has_it` | `Acc::place`'s row copies, over a full tczyx grid with a pinned axis and chunks clipping at every edge — at `zstep` 1, 2 and 3, so a step has to keep its phase across a chunk boundary |
 
 `roi_matches_the_full_read` is the important one — it is what makes streaming safe, and

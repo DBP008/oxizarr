@@ -1324,7 +1324,7 @@ impl Doc {
         egui::CollapsingHeader::new(RichText::new("Annotations").strong())
             .id_salt(("ann", self.id))
             .show(ui, |ui| {
-                self.ann_ui(ui, ctx, img.extent(0), &unit(&img.unit()));
+                self.ann_ui(ui, ctx, &img);
             });
 
         ui.separator();
@@ -1851,7 +1851,9 @@ impl Doc {
     }
 
     /// The annotations half of the sidebar: the tool palette, then one row per mark.
-    fn ann_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, e: [f32; 3], unit: &str) {
+    fn ann_ui(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, img: &Image) {
+        let (e, unit) = (img.extent(0), unit(&img.unit()));
+        let unit = unit.as_str();
         ui.horizontal(|ui| {
             for (k, glyph, tip) in TOOLS {
                 let sel = self.tool == k;
@@ -1929,10 +1931,18 @@ impl Doc {
         ui.horizontal(|ui| {
             if ui
                 .button(iconed(ico::COPY, ACCENT, "Copy"))
-                .on_hover_text("Level-0 (t, z, y, x) pixels, as napari add_shapes / add_points")
+                .on_hover_text(
+                    "One row per vertex: level-0 pixel index and microns, \
+                     every dimension. pd.DataFrame(json.loads(text))",
+                )
                 .clicked()
             {
-                ctx.copy_text(export(&self.anns, self.dims().unwrap_or([1; 3])));
+                ctx.copy_text(export(
+                    &self.anns,
+                    self.dims().unwrap_or([1; 3]),
+                    img.voxel(0),
+                    unit,
+                ));
             }
             if ui.button(iconed(ico::TRASH, RED, "Clear")).clicked() {
                 self.anns.clear();
@@ -1941,117 +1951,122 @@ impl Doc {
             }
         });
         ui.label(
-            RichText::new("Paste a copied document anywhere to load it back.")
+            RichText::new("Paste a copied table anywhere to load it back.")
                 .small()
                 .color(Color32::from_gray(140)),
         );
     }
 }
 
-/// Marks as level-0 pixel coordinates in (t, z, y, x), spelled napari's way:
+/// Marks as a dataframe: one row per vertex, with both the level-0 pixel index and
+/// the physical position of every dimension. `pd.DataFrame(json.loads(text))`, and
+/// `groupby("id")` gets a mark back:
 ///
 /// ```python
-/// viewer.add_shapes(d["shapes"], shape_type=d["shape_types"])
-/// viewer.add_points(d["points"])
+/// df = pd.DataFrame(json.loads(text))
+/// g = df[df.shape_type != "point"].groupby("id", sort=False)
+/// viewer.add_shapes([d[list("tzyx")].values for _, d in g],
+///                   shape_type=[d.shape_type.iloc[0] for _, d in g])
+/// viewer.add_points(df[df.shape_type == "point"][list("tzyx")].values)
 /// ```
-fn export(anns: &[Ann], dims: [usize; 3]) -> String {
-    // napari puts pixel *centres* on integers, so a normalised coordinate loses the
-    // half. The plane axis is snapped to its slice — a mark has to land on one to be
-    // drawn, and coming back half a voxel out would take it off its own plane.
-    let px = |a: &Ann, q: &[f32; 3]| {
-        let c = |view: usize, n: usize| {
-            let v = q[view] * n as f32 - 0.5;
-            if view == a.axis {
-                v.round()
-            } else {
-                v
-            }
-        };
-        serde_json::json!([a.t, c(0, dims[2]), c(1, dims[1]), c(2, dims[0])])
-    };
-    let (mut pts, mut pm) = (vec![], vec![]);
-    let (mut shp, mut ty, mut sm) = (vec![], vec![], vec![]);
-    for a in anns {
-        let meta = serde_json::json!({
-            "axis": a.axis, "text": a.text, "color": hex(a.col), "fill": a.col.a(),
-        });
-        if a.kind == Kind::Point {
-            pts.push(px(a, &a.v[0]));
-            pm.push(meta);
-        } else {
-            shp.push(serde_json::Value::Array(
-                a.v.iter().map(|q| px(a, q)).collect(),
-            ));
-            ty.push(serde_json::json!(a.kind.name()));
-            sm.push(meta);
+///
+/// `vox` is the level-0 voxel size in (z, y, x), in `unit`s. A store that declares no
+/// physical unit gets nulls in the micron columns rather than a made-up number.
+fn export(anns: &[Ann], dims: [usize; 3], vox: [f32; 3], unit: &str) -> String {
+    let um = um_per(unit);
+    let mut rows = vec![];
+    for (id, a) in anns.iter().enumerate() {
+        for (n, q) in a.v.iter().enumerate() {
+            // napari puts pixel *centres* on integers, so a normalised coordinate
+            // loses the half. The plane axis is snapped to its slice — a mark has to
+            // land on one to be drawn, and coming back half a voxel out would take it
+            // off its own plane.
+            let px = |view: usize, len: usize| {
+                let v = (q[view] * len as f32 - 0.5) as f64;
+                if view == a.axis {
+                    v.round()
+                } else {
+                    v
+                }
+            };
+            let (z, y, x) = (px(0, dims[2]), px(1, dims[1]), px(2, dims[0]));
+            let phys = |v: f64, view: usize| um.map(|f| v * vox[view] as f64 * f);
+            rows.push(serde_json::json!({
+                "id": id,
+                "shape_type": a.kind.name(),
+                "vertex": n,
+                "axis": a.axis,
+                "label": a.text,
+                "color": hex(a.col),
+                "fill": a.col.a(),
+                "t": a.t,
+                "z": z, "y": y, "x": x,
+                "z_um": phys(z, 0), "y_um": phys(y, 1), "x_um": phys(x, 2),
+            }));
         }
     }
-    serde_json::json!({
-        "points": pts, "point_meta": pm,
-        "shapes": shp, "shape_types": ty, "shape_meta": sm,
-    })
-    .to_string()
+    serde_json::Value::Array(rows).to_string()
 }
 
-/// The inverse of `export`. Returns how many marks were read, so a paste that is
-/// not an annotation document can fall through to the URL branch.
+/// Microns per `unit`, if it is a metric length at all. A store with no declared unit
+/// measures in pixels, and there is no honest micron to give for those.
+fn um_per(unit: &str) -> Option<f64> {
+    LADDER
+        .iter()
+        .find(|(n, _)| *n == unit)
+        .map(|(_, f)| f / 1e-6)
+}
+
+/// The inverse of `export`: consecutive rows sharing an `id` are one mark. Returns how
+/// many were read, so a paste that is not an annotation table can fall through to the
+/// URL branch. The micron columns are output only — the pixel index is the coordinate.
 fn import(anns: &mut Vec<Ann>, j: &serde_json::Value, dims: [usize; 3]) -> usize {
     let n0 = anns.len();
-    let norm = |row: &serde_json::Value| -> Option<(usize, [f32; 3])> {
-        let r = row.as_array()?;
-        let f = |i: usize| r.get(i)?.as_f64().map(|v| v as f32);
+    let Some(rows) = j.as_array() else { return 0 };
+    // the id of the last row and the mark it landed in, so the next row can join it
+    let mut prev: Option<(u64, usize)> = None;
+    for r in rows {
+        let Some(o) = r.as_object() else { continue };
+        let g = |k: &str| o.get(k);
+        let f = |k: &str| g(k)?.as_f64();
+        let u = |k: &str, d: u64| g(k).and_then(|v| v.as_u64()).unwrap_or(d);
         // (t, z, y, x) in level-0 pixels, centres on integers; dims is (x, y, z)
+        let (Some(z), Some(y), Some(x)) = (f("z"), f("y"), f("x")) else {
+            continue;
+        };
         let v = [
-            (f(1)? + 0.5) / dims[2] as f32,
-            (f(2)? + 0.5) / dims[1] as f32,
-            (f(3)? + 0.5) / dims[0] as f32,
+            (z as f32 + 0.5) / dims[2] as f32,
+            (y as f32 + 0.5) / dims[1] as f32,
+            (x as f32 + 0.5) / dims[0] as f32,
         ];
-        Some((f(0)? as usize, v))
-    };
-    let mut take = |kind: Kind, rows: &serde_json::Value, meta: Option<&serde_json::Value>| {
-        let m = meta.and_then(|m| m.as_object());
-        let g = |k: &str| m.and_then(|m| m.get(k));
-        let axis = g("axis").and_then(|v| v.as_u64()).unwrap_or(0) as usize;
-        let alpha = g("fill").and_then(|v| v.as_u64()).unwrap_or(60) as u8;
-        let col = unhex(
-            g("color").and_then(|v| v.as_str()).unwrap_or("#ffffff"),
-            alpha,
-        );
-        let Some(rows) = rows.as_array() else { return };
-        let v: Vec<[f32; 3]> = rows.iter().filter_map(&norm).map(|x| x.1).collect();
-        let t = rows.first().and_then(&norm).map_or(0, |x| x.0);
-        if v.is_empty() {
-            return;
+        // rows sharing an id are the vertices of one mark; a row with no id is its own
+        let id = g("id").and_then(|v| v.as_u64());
+        if let (Some(id), Some((p, at))) = (id, prev) {
+            if id == p {
+                anns[at].v.push(v);
+                continue;
+            }
         }
+        let alpha = u("fill", 60) as u8;
         anns.push(Ann {
-            kind,
-            v,
-            axis: axis.min(2),
-            t,
-            text: g("text").and_then(|v| v.as_str()).unwrap_or("").to_string(),
-            col,
+            kind: g("shape_type")
+                .and_then(|v| v.as_str())
+                .and_then(Kind::from_name)
+                .unwrap_or(Kind::Point),
+            v: vec![v],
+            axis: (u("axis", 0) as usize).min(2),
+            t: u("t", 0) as usize,
+            text: g("label")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .to_string(),
+            col: unhex(
+                g("color").and_then(|v| v.as_str()).unwrap_or("#ffffff"),
+                alpha,
+            ),
             show: true,
         });
-    };
-    if let Some(pts) = j.get("points").and_then(|v| v.as_array()) {
-        for (i, row) in pts.iter().enumerate() {
-            take(
-                Kind::Point,
-                &serde_json::Value::Array(vec![row.clone()]),
-                j.get("point_meta").and_then(|m| m.get(i)),
-            );
-        }
-    }
-    if let Some(sh) = j.get("shapes").and_then(|v| v.as_array()) {
-        for (i, rows) in sh.iter().enumerate() {
-            let k = j
-                .get("shape_types")
-                .and_then(|t| t.get(i))
-                .and_then(|t| t.as_str())
-                .and_then(Kind::from_name)
-                .unwrap_or(Kind::Polygon);
-            take(k, rows, j.get("shape_meta").and_then(|m| m.get(i)));
-        }
+        prev = id.map(|id| (id, anns.len() - 1));
     }
     anns.len() - n0
 }
@@ -3451,13 +3466,38 @@ mod tests {
             ann(Kind::Rect, vec![[0.5, 0.1, 0.2], [0.5, 0.3, 0.4]], 0),
         ];
         src[1].text = "cell".into();
-        let j: serde_json::Value = serde_json::from_str(&export(&src, dims)).unwrap();
-        assert_eq!(j["shape_types"][0], "rectangle");
-        // level-0 pixels, in (t, z, y, x)
-        assert_eq!(j["points"][0], serde_json::json!([0, 25.0, 49.5, 74.5]));
+        // 0.5 µm voxels in z, 0.36 in y and x — the anisotropy a micron column is for
+        let vox = [0.5, 0.36, 0.36];
+        let j: serde_json::Value = serde_json::from_str(&export(&src, dims, vox, "µm")).unwrap();
+        // one row per vertex: the point, then the rectangle's two corners
+        assert_eq!(j.as_array().unwrap().len(), 3);
+        assert_eq!(j[0]["shape_type"], "point");
+        assert_eq!(j[1]["shape_type"], "rectangle");
+        assert_eq!(j[2]["id"], 1);
+        assert_eq!(j[2]["vertex"], 1);
+        // level-0 pixel index, with the plane axis snapped to its slice
+        assert_eq!(
+            [&j[0]["t"], &j[0]["z"], &j[0]["y"], &j[0]["x"]],
+            [
+                &serde_json::json!(0),
+                &serde_json::json!(25.0),
+                &serde_json::json!(49.5),
+                &serde_json::json!(74.5)
+            ]
+        );
+        // and the same point in microns, per dimension
+        assert_eq!(j[0]["z_um"], serde_json::json!(25.0 * 0.5));
+        assert!((j[0]["y_um"].as_f64().unwrap() - 49.5 * 0.36).abs() < 1e-5, "{}", j[0]["y_um"]);
+        // a nanometre store is converted, and one with no physical unit says so
+        let nm: serde_json::Value =
+            serde_json::from_str(&export(&src, dims, [1000.0, 1.0, 1.0], "nm")).unwrap();
+        assert_eq!(nm[0]["z_um"], serde_json::json!(25.0));
+        let px: serde_json::Value = serde_json::from_str(&export(&src, dims, vox, "px")).unwrap();
+        assert!(px[0]["z_um"].is_null(), "no unit, no micron");
 
         let mut back = vec![];
         assert_eq!(import(&mut back, &j, dims), 2);
+        assert_eq!(back[1].v.len(), 2, "the rows sharing an id are one mark");
         // a mark that comes back off its own plane is a mark that never draws
         for (a, b) in src.iter().zip(&back) {
             assert!(
