@@ -485,6 +485,18 @@ position in that list. `Doc::hover` is the two-way selection sync between the ta
 the canvas; the pane paints *before* the canvas, so whoever writes it also calls
 `request_repaint`, or the highlight only appears while the mouse is still moving.
 
+**The pane is only on screen in 2D**, and that is the whole signal that the tools are
+gone: it used to stay open in Ortho with a greyed-out palette and a line explaining
+itself, which says the same thing worse. `App::ann_shown` is the one predicate behind
+it — `self.ann` is what the user *asked for* and survives a trip through Ortho, so
+coming back to 2D reopens a pane that was open, and the button, the pane and the mode
+can never disagree. The button toggles what is on screen rather than that hidden
+intent, and opening it from Ortho calls `set_mode(Mode::Two)`: asking for the pane is
+asking for the mode that can use it. With nothing open there is no mode to disagree
+with (`is_none_or`), or the button would be dead on the empty gallery. Annotations are
+still *drawn* in Ortho and 3D — `ann_draw` runs regardless — they just cannot be edited
+there.
+
 Deliberately not done: rotation handles (a rotated rectangle is a 4-vertex polygon),
 redo, drag-to-reorder rows, 3D shapes, layers, holes in polygons, per-annotation visibility,
 a floating pane, writing to the store.

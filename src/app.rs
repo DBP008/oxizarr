@@ -3063,7 +3063,7 @@ impl App {
     /// the clipboard. Snapped to the right edge, because a `SidePanel` shrinks the
     /// central rect for free and a `Window` over it would cover the canvas.
     fn ann_panel(&mut self, ctx: &egui::Context) {
-        if !self.ann {
+        if !self.ann_shown() {
             return;
         }
         egui::SidePanel::right("annotations")
@@ -3096,36 +3096,26 @@ impl App {
         let dims = img.dims(0);
         let d = &mut self.docs[di];
 
-        let flat = d.mode == Mode::Two;
-        ui.add_enabled_ui(flat, |ui| {
-            ui.horizontal(|ui| {
-                for (k, glyph, tip) in TOOLS {
-                    let sel = d.tool == k;
-                    if ui
-                        .selectable_label(sel, iconed(glyph, on(sel, ACCENT), ""))
-                        .on_hover_text(tip)
-                        .clicked()
-                    {
-                        d.finish();
-                        d.tool = if sel { None } else { k };
-                    }
+        // no greyed-out palette and no line explaining it: `App::ann_shown` means this
+        // body only ever runs in 2D, so the tools here are always live
+        ui.horizontal(|ui| {
+            for (k, glyph, tip) in TOOLS {
+                let sel = d.tool == k;
+                if ui
+                    .selectable_label(sel, iconed(glyph, on(sel, ACCENT), ""))
+                    .on_hover_text(tip)
+                    .clicked()
+                {
+                    d.finish();
+                    d.tool = if sel { None } else { k };
                 }
-            });
+            }
         });
-        if flat {
-            ui.label(RichText::new(d.hint()).small().color(if d.tool.is_some() {
-                AMBER
-            } else {
-                Color32::from_gray(140)
-            }));
+        ui.label(RichText::new(d.hint()).small().color(if d.tool.is_some() {
+            AMBER
         } else {
-            // they are still drawn in Ortho, just not editable there
-            ui.label(
-                RichText::new("Annotations are drawn in 2D — press 1 to go back.")
-                    .small()
-                    .color(AMBER),
-            );
-        }
+            Color32::from_gray(140)
+        }));
         if d.tool == Some(Kind::Pencil) {
             ui.horizontal(|ui| {
                 ui.label("smoothing");
@@ -3325,15 +3315,21 @@ impl App {
                 {
                     self.show_side = !self.show_side;
                 }
+                let shown = self.ann_shown();
                 if ui
                     .selectable_label(
-                        self.ann,
-                        iconed(ico::POLYGON, on(self.ann, VIOLET), "Annotations"),
+                        shown,
+                        iconed(ico::POLYGON, on(shown, VIOLET), "Annotations"),
                     )
-                    .on_hover_text("Points and shapes drawn on the slice views")
+                    .on_hover_text("Points and shapes drawn on the slice views (2D)")
                     .clicked()
                 {
-                    self.ann = !self.ann;
+                    // the button toggles what is on screen, not a hidden intent: asking
+                    // for the pane from Ortho is asking for the mode that can use it
+                    self.ann = !shown;
+                    if self.ann {
+                        self.set_mode(Mode::Two);
+                    }
                 }
                 if ui
                     .selectable_label(
@@ -3840,6 +3836,21 @@ impl App {
                 self.docs[i].tool = None;
             }
         }
+    }
+
+    /// Is the annotations pane actually on screen? `self.ann` is what the user asked
+    /// for and survives a trip through Ortho; annotating is 2D only, so the pane is not
+    /// shown outside it. **The pane closing is the signal** that the tools are gone —
+    /// it used to stay open with everything in it greyed out and a line explaining
+    /// itself, which is a worse way to say the same thing. Both halves are this one
+    /// predicate, so the button, the pane and the mode can never disagree.
+    /// With nothing open there is no mode to disagree with, and the pane says so
+    /// itself — `is_none_or`, or the button would be dead on the empty gallery.
+    fn ann_shown(&self) -> bool {
+        self.ann
+            && self
+                .mode_target()
+                .is_none_or(|i| self.docs[i].mode == Mode::Two)
     }
 
     /// The image a mode switch acts on: the active one, or its host if it is an overlay.
