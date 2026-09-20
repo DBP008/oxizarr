@@ -390,9 +390,14 @@ the region in view, so zooming in has to sharpen what the wand traces, while `ba
 the coarse overview — in 2D only the z slab in view. Read `base` alone and the wand
 traces the overview however far you zoom, handing back an outline blockier than the
 pixels on screen. `Doc::wand_in` is one volume's worth, which is why the volume is a
-parameter and not a field read; an empty result means the seed was not in that box, and
-a seed that *is* in one always fills at least its own pixel. `Doc::probe` reads the two
-in the same order, for the same reason.
+parameter and not a field read. `Doc::probe` reads the two in the same order, for the
+same reason.
+
+**Which one answers is decided by `Doc::holds`, not by an empty result.** Emptiness has
+other causes — an outline thinned away to a line, a seed off the visible patch — and
+reading it as "the seed was not in that box" quietly promoted the overview: the click
+came back as a blocky region from the *coarsest* level, exactly the thing reading
+`detail` was supposed to fix, and only while zoomed in, which is when the two differ.
 
 The channel is the first with `on` set — alt-click on a channel's eye already solos
 one, so that is how the wand is aimed, and there is no new state. A label image needs
@@ -421,6 +426,18 @@ Two pieces of geometry, both with a reason not to be the obvious thing:
   what lets the walk start rightwards with the region on its right, the invariant every
   turn preserves. The outline is then thinned by `Doc::smooth`, the same tolerance the
   pencil uses, converted into grid units — otherwise a staircase exports a row per pixel.
+* **That conversion is a physical length over a physical length.** `Doc::smooth` is in
+  the store's units, so it divides by the *level's voxel size* (times the z stride where
+  the grid is strided), not by the level's downsample factor — which left µm pretending
+  to be grid units, a voxel size out. A store whose voxel is bigger than 1 of its own
+  units (a nanometre store: 360 nm voxels, tolerance 720) got an `eps` of 720 grid units
+  and every ring collapsed, so every wand click fell through to the overview.
+* **`thin` is RDP that never eats the whole ring.** Plain RDP keeps its two ends, which
+  on a *ring* are neighbours, so a region smaller than the tolerance measures as flat
+  and comes back as a two-point line. Zoomed in far enough the wand traces one voxel at
+  a time and `smooth` is two voxels, so on a ring that is the common case, not the
+  corner one. A one-voxel click is its voxel square — 0.13 µm² on `idr0062A/6001240`,
+  where RDP alone trimmed a corner off and returned half of it.
 * **A diagonal self-touch is walked through the same corner twice**, and left as one
   point it pinches the ring. A pinched ring has no ear *anywhere*, so `ear_clip` gives
   up on its first pass and the fill comes out as two giant triangles across the whole
@@ -703,7 +720,7 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | `app::annotations_land_where_they_were_drawn` | plane visibility and the fade distance with the `2 - axis` trap in them, the hit test picking a vertex over an edge and a fill over neither, and ear clipping covering a concave polygon exactly once |
 | `app::ear_clipping_finishes_whatever_it_is_given` | a duplicated vertex, a self-crossing bowtie, two points, four identical points and four collinear ones all terminate and consume the whole polygon |
 | `app::a_diagonal_pinch_still_triangulates` | a region touching itself diagonally comes back with no repeated vertex, so `ear_clip` covers it in `n-2` triangles instead of giving up and filling a wedge |
-| `app::wand_traces_the_region_it_filled` | the traced outline encloses exactly the pixels the fill took — area, and every pixel centre on the right side of it — over a concave region, a single pixel, and a diagonal touch that must stay two regions |
+| `app::wand_traces_the_region_it_filled` | the traced outline encloses exactly the pixels the fill took — area, and every pixel centre on the right side of it — over a concave region, a single pixel, and a diagonal touch that must stay two regions — and that `thin` keeps the single pixel's square where plain RDP loses it |
 | `app::annotations_round_trip_through_json` | an exported table reads back as the same annotations, in the same planes and colours, and its micron columns follow the voxel size — nulls when the store declares no unit |
 | `ngff::place_lands_every_voxel_where_the_full_array_has_it` | `Acc::place`'s row copies, over a full tczyx grid with a pinned axis and chunks clipping at every edge — at `zstep` 1, 2 and 3, so a step has to keep its phase across a chunk boundary |
 

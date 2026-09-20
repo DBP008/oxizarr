@@ -1683,6 +1683,16 @@ fn simplify(p: &[egui::Pos2], eps: f32) -> Vec<egui::Pos2> {
     out
 }
 
+/// `simplify` on a closed ring, but never down to nothing. RDP keeps the two ends,
+/// which on a ring are neighbours, so a region smaller than the tolerance measures as
+/// flat and comes back as a two-point line — no polygon at all. The wand traces one
+/// voxel at a time when it is zoomed in far enough, and `smooth` is two voxels, so on
+/// a ring that is the common case, not the corner one.
+fn thin(ring: Vec<egui::Pos2>, eps: f32) -> Vec<egui::Pos2> {
+    let out = simplify(&ring, eps);
+    if out.len() < 3 { ring } else { out }
+}
+
 /// One Chaikin pass: every segment gives up its ends at a quarter and three quarters,
 /// which rounds the corners off without pulling the curve away from them. The two
 /// endpoints stay exactly where they were drawn.
@@ -1966,16 +1976,30 @@ impl Doc {
         off: [f32; 2],
         scale: [f32; 2],
     ) -> Vec<Vec<[f32; 3]>> {
-        // an empty result means the seed was not in that volume: a seed that *is* in
-        // one always fills at least its own pixel, which traces to a four-corner square
+        // Which volume answers is whose box holds the seed, never whether the fill came
+        // back empty. Emptiness has other causes — an outline thinned away to a line, a
+        // seed off the visible patch — and reading it as "not in this box" quietly
+        // promoted the overview, so a zoomed-in click came back as a blocky region from
+        // the coarsest level: the very thing reading `detail` is here to prevent.
         [self.detail.as_ref(), self.base.as_ref()]
             .into_iter()
             .flatten()
-            .find_map(|v| {
-                let out = self.wand_in(v, seed, axis, tol, global, off, scale);
-                (!out.is_empty()).then_some(out)
-            })
+            .find(|v| self.holds(v, seed))
+            .map(|v| self.wand_in(v, seed, axis, tol, global, off, scale))
             .unwrap_or_default()
+    }
+
+    /// Does this volume's box hold the point? Normalised (z, y, x) in, ROI order
+    /// inside — the same containment `Doc::probe` reads with.
+    fn holds(&self, v: &Volume, n: [f32; 3]) -> bool {
+        self.img.as_ref().is_some_and(|img| {
+            let l = img.dims(v.roi.level);
+            (0..3).all(|a| {
+                let g = (n[2 - a] * l[a] as f32) as i64;
+                let o = v.roi.origin[a] as i64;
+                g >= o && g < o + v.roi.size[a] as i64
+            })
+        })
     }
 
     /// One volume's worth of `wand`. Everything here is in that volume's own level and
@@ -2075,10 +2099,13 @@ impl Doc {
         } else {
             vec![si]
         };
-        // the outline is thinned in the image's own units, the same tolerance the
-        // pencil uses, so a traced staircase does not export a row per pixel
-        let eps = self.smooth
-            / (stride(u) as f32 * img.dims(0)[u] as f32 / lvl[u].max(1) as f32).max(1e-6);
+        // The outline is thinned in the image's own units, the same tolerance the
+        // pencil uses, so a traced staircase does not export a row per pixel. `smooth`
+        // is a *physical* length, so what it divides by is the physical size of one step
+        // of this grid — the level's voxel, times the z stride where the grid is strided.
+        // Dividing by the level's downsample factor instead left µm pretending to be
+        // grid units, a voxel size out.
+        let eps = self.smooth / (img.voxel(v.roi.level)[2 - u] * stride(u) as f32).max(1e-6);
         for s in starts {
             // ponytail: 64 regions a click, each with its own mask. Plenty for a field
             // of cells; label the components in one pass if that ever stops being true.
@@ -2093,10 +2120,7 @@ impl Doc {
             let Some(top) = comp.iter().position(|&b| b) else {
                 continue;
             };
-            let ring = simplify(&trace(&comp, bw, bh, top), eps);
-            if ring.len() < 3 {
-                continue;
-            }
+            let ring = thin(trace(&comp, bw, bh, top), eps);
             out.push(
                 ring.iter()
                     .map(|q| {
@@ -4559,6 +4583,13 @@ mod tests {
         let ring = trace(&one, w, h, 4 + 4 * w);
         assert_eq!(ring.len(), 4);
         assert!((area2(&ring).abs() / 2.0 - 1.0).abs() < 1e-3);
+
+        // ...and survives the thinning. Plain RDP keeps only its two ends, which on a
+        // ring are neighbours, so a tolerance wider than the region wipes it out — and
+        // an outline that comes back empty is a click the wand hands to the coarse
+        // overview, which is what made a zoomed-in selection blocky.
+        assert!(simplify(&ring, 2.0).len() < 3, "RDP alone loses the square");
+        assert_eq!(thin(ring.clone(), 2.0), ring, "thinning keeps it");
     }
 
     /// A region that touches itself only diagonally is walked through the same corner
