@@ -616,6 +616,18 @@ The bindings are also listed in **Help** (top bar, before Dev), a window like th
 one. `App::help_panel` holds its own copy of the table — if it and `App::keys` ever
 disagree, `keys` is the one that is right.
 
+**Starting up** is two waits, and they want different things. The first is the 7 MB
+wasm, which egui cannot draw over because egui is what is being fetched — that is the
+`#boot` splash in `index.html`, and `main.rs` takes it down *when `WebRunner::start`
+resolves*, never on a timer: a timer either uncovers a black page on a slow fetch or
+hides a painted canvas on a fast one. A failed start writes the error into the splash,
+since the canvas is blank and the panic hook only reaches the console. The second wait
+is the first load of a deep-linked store, which has a `Doc` but no `base` yet;
+`viewport` puts an `egui::Spinner` above `Doc::status` there, because a line of grey
+text on black reads as broken rather than busy. Not a modal: a load is already
+non-blocking — you can open a second image, or pan the one beside it — and a modal
+would say otherwise.
+
 The empty state is `App::gallery`: large text and one **Demo** button, which opens
 every store in `app::EXAMPLES` at once, each in its own mode and optional colormap
 (`App::demo`, which has to clear `Doc::fresh` — `on_image` otherwise forces 2D on a

@@ -43,15 +43,14 @@ fn main() {
     use eframe::wasm_bindgen::JsCast as _;
     console_error_panic_hook::set_once();
     wasm_bindgen_futures::spawn_local(async {
-        let canvas = web_sys::window()
-            .unwrap()
-            .document()
-            .unwrap()
+        let doc = web_sys::window().unwrap().document().unwrap();
+        let canvas = doc
             .get_element_by_id("canvas")
             .unwrap()
             .dyn_into::<web_sys::HtmlCanvasElement>()
             .unwrap();
-        eframe::WebRunner::new()
+        let boot = doc.get_element_by_id("boot");
+        let started = eframe::WebRunner::new()
             .start(
                 canvas,
                 eframe::WebOptions {
@@ -60,7 +59,16 @@ fn main() {
                 },
                 Box::new(|cc| Ok(Box::new(app::App::new(cc)))),
             )
-            .await
-            .expect("failed to start eframe");
+            .await;
+        // The splash comes down when there is something behind it, not on a timer.
+        // A failed start is the one case where it has to stay: the canvas is blank
+        // and the panic hook only reaches the console.
+        match (started, boot) {
+            (Ok(_), Some(b)) => b.remove(),
+            (Err(e), Some(b)) => b.set_text_content(Some(&format!("failed to start: {e:?}"))),
+            // no splash to write into: the console hook is all that is left
+            (Err(e), None) => panic!("failed to start eframe: {e:?}"),
+            (Ok(_), None) => {}
+        }
     });
 }

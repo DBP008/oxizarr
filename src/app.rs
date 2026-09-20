@@ -1085,6 +1085,18 @@ impl Doc {
             ui.set_clip_rect(rect);
             let s = rect.size();
             if self.base.is_none() {
+                // Nothing to paint yet, so this is the whole app for the first few
+                // seconds of a deep link. A spinner says "working" where a line of
+                // grey text reads as "broken".
+                if self.busy().is_some() {
+                    ui.put(
+                        egui::Rect::from_center_size(
+                            rect.center() - Vec2::new(0.0, 26.0),
+                            Vec2::splat(28.0),
+                        ),
+                        egui::Spinner::new().size(28.0),
+                    );
+                }
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
