@@ -65,6 +65,16 @@ enum Drag {
     Cross,
     /// A mark being drawn, moved (`None`) or edited at one vertex (`Some(k)`).
     Ann(usize, Option<usize>),
+    /// A pencil stroke, collecting points for as long as the button is down.
+    Pencil(usize),
+}
+
+impl Drag {
+    /// Is the marks layer holding this drag? Miss a variant here and `slice` takes the
+    /// drag back for panning halfway through a stroke.
+    fn on_mark(self) -> bool {
+        matches!(self, Drag::Ann(..) | Drag::Pencil(..))
+    }
 }
 
 // =========================================================================
@@ -155,6 +165,8 @@ struct Doc {
     menu: Option<usize>,
     /// Where a two-corner drag began, so Alt can grow the shape about it.
     anchor: [f32; 3],
+    /// How far a pencil stroke may stray from the hand that drew it, in screen pixels.
+    smooth: f32,
     /// Whole-list snapshots, pushed at gesture boundaries (see `Doc::mark`).
     undo: egui::util::undoer::Undoer<Vec<Ann>>,
 }
@@ -225,6 +237,7 @@ impl Doc {
             hover: None,
             menu: None,
             anchor: [0.0; 3],
+            smooth: 2.0,
             undo: Default::default(),
         }
     }
@@ -855,7 +868,7 @@ impl Doc {
         // annotations claim the drag first: with a tool live, or a mark under the
         // cursor, a drag is drawing, not panning
         let took = self.ann_input(&resp, rect, axis, off0, scale);
-        if resp.drag_started() && !matches!(self.drag, Drag::Ann(..)) {
+        if resp.drag_started() && !self.drag.on_mark() {
             let near = resp.interact_pointer_pos().is_some_and(|p| {
                 let q = plane(p, off0);
                 self.mode == Mode::Ortho
@@ -880,7 +893,7 @@ impl Doc {
         let v = self.views[axis];
         let off = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
 
-        let annotating = took || self.tool.is_some() || matches!(self.drag, Drag::Ann(..));
+        let annotating = took || self.tool.is_some() || self.drag.on_mark();
         if resp.double_clicked() && !annotating {
             self.fit();
         }
@@ -1429,10 +1442,13 @@ enum Kind {
     Rect,
     Ellipse,
     Polygon,
+    /// A stroke dragged freehand. It *is* a path — that is what it exports as — and
+    /// only the way it is drawn differs.
+    Pencil,
 }
 
 /// The tool palette, in the order `A` cycles through it. `None` is select.
-const TOOLS: [(Option<Kind>, &str, &str); 7] = [
+const TOOLS: [(Option<Kind>, &str, &str); 8] = [
     (None, ico::CURSOR, "select, move, edit"),
     (Some(Kind::Point), ico::MAP_PIN, "point: click"),
     (Some(Kind::Line), ico::LINE_SEGMENT, "line: drag"),
@@ -1448,6 +1464,12 @@ const TOOLS: [(Option<Kind>, &str, &str); 7] = [
         ico::POLYGON,
         "polygon: click per point, Enter closes",
     ),
+    // last, so `from_name` still resolves an imported "path" to `Path`
+    (
+        Some(Kind::Pencil),
+        ico::PENCIL,
+        "pencil: drag to draw freehand",
+    ),
 ];
 
 /// Marks cycle through these so two drawn in a row never look alike.
@@ -1458,7 +1480,7 @@ impl Kind {
         match self {
             Kind::Point => "point",
             Kind::Line => "line",
-            Kind::Path => "path",
+            Kind::Path | Kind::Pencil => "path",
             Kind::Rect => "rectangle",
             Kind::Ellipse => "ellipse",
             Kind::Polygon => "polygon",
@@ -1581,6 +1603,58 @@ fn inside(q: egui::Pos2, p: &[egui::Pos2]) -> bool {
     hit
 }
 
+/// What a pencil stroke keeps of the hand that drew it. `amount` is how far, in
+/// screen pixels, the result may stray from the samples: thin them out first, then
+/// round off what is left. Pixels, because that is what the stroke was drawn in and
+/// what it will be judged in.
+fn smooth_stroke(p: &[egui::Pos2], amount: f32) -> Vec<egui::Pos2> {
+    if amount <= 0.0 {
+        return p.to_vec();
+    }
+    chaikin(&simplify(p, amount))
+}
+
+/// Ramer–Douglas–Peucker: drop every point that was never further than `eps` from the
+/// line its neighbours already describe. A stroke is hundreds of samples and each one
+/// is a row in the exported table.
+fn simplify(p: &[egui::Pos2], eps: f32) -> Vec<egui::Pos2> {
+    let n = p.len();
+    if n < 3 {
+        return p.to_vec();
+    }
+    let (mut worst, mut at) = (0.0, 0);
+    for i in 1..n - 1 {
+        let d = seg_dist(p[i], p[0], p[n - 1]);
+        if d > worst {
+            (worst, at) = (d, i);
+        }
+    }
+    if worst <= eps {
+        return vec![p[0], p[n - 1]];
+    }
+    let mut out = simplify(&p[..=at], eps);
+    out.pop(); // the split point belongs to both halves
+    out.extend(simplify(&p[at..], eps));
+    out
+}
+
+/// One Chaikin pass: every segment gives up its ends at a quarter and three quarters,
+/// which rounds the corners off without pulling the curve away from them. The two
+/// endpoints stay exactly where they were drawn.
+fn chaikin(p: &[egui::Pos2]) -> Vec<egui::Pos2> {
+    if p.len() < 3 {
+        return p.to_vec();
+    }
+    let mut out = vec![p[0]];
+    for w in p.windows(2) {
+        let d = w[1] - w[0];
+        out.push(w[0] + d * 0.25);
+        out.push(w[0] + d * 0.75);
+    }
+    out.push(p[p.len() - 1]);
+    out
+}
+
 fn seg_dist(q: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
     let ab = b - a;
     let t = if ab.length_sq() < 1e-6 {
@@ -1610,7 +1684,7 @@ fn size_of(a: &Ann, e: [f32; 3]) -> Option<(f64, bool)> {
     let span = |p: &[[f64; 2]]| ((p[1][0] - p[0][0]).abs(), (p[1][1] - p[0][1]).abs());
     match a.kind {
         Kind::Point => None,
-        Kind::Line | Kind::Path => Some((
+        Kind::Line | Kind::Path | Kind::Pencil => Some((
             p.windows(2)
                 .map(|w| ((w[1][0] - w[0][0]).powi(2) + (w[1][1] - w[0][1]).powi(2)).sqrt())
                 .sum(),
@@ -1674,6 +1748,7 @@ impl Doc {
         let k = self.tool?;
         Some(match k {
             Kind::Point => "point — click to place".into(),
+            Kind::Pencil => "pencil — drag to draw freehand".into(),
             k if k.freehand() => format!(
                 "{} — click each vertex · Enter closes · Backspace drops one · Esc cancels",
                 k.name()
@@ -1727,6 +1802,12 @@ impl Doc {
         off: [f32; 2],
         scale: [f32; 2],
     ) -> bool {
+        // Marks are a 2D business. Ortho's panels would let you draw on three planes
+        // at once through one crosshair, and the volume view has no plane at all — so
+        // outside 2D they are shown and nothing more.
+        if self.mode != Mode::Two {
+            return false;
+        }
         let (ha, va) = in_plane(axis);
         let (rw, rh) = (rect.width(), rect.height());
         let (cz, t, dims) = (self.cross[axis], self.t, self.dims().unwrap_or([1; 3]));
@@ -1758,7 +1839,7 @@ impl Doc {
                 resp.ctx.request_repaint();
             }
             let icon = match (self.drag, self.tool, self.hover) {
-                (Drag::Ann(..), _, _) => Some(egui::CursorIcon::Grabbing),
+                (d, _, _) if d.on_mark() => Some(egui::CursorIcon::Grabbing),
                 (_, Some(_), _) => Some(egui::CursorIcon::Crosshair),
                 (_, None, Some((_, Some(_)))) => Some(egui::CursorIcon::ResizeNwSe),
                 (_, None, Some((_, None))) => Some(egui::CursorIcon::Grab),
@@ -1783,6 +1864,15 @@ impl Doc {
 
         if resp.drag_started() {
             match self.tool {
+                // the stroke starts at the pen and collects points until you let go
+                Some(Kind::Pencil) => {
+                    self.mark();
+                    let n = self.anns.len();
+                    self.anns
+                        .push(Ann::new(Kind::Pencil, vec![un(p)], axis, t, n));
+                    self.sel = Some(n);
+                    self.drag = Drag::Pencil(n);
+                }
                 // a two-corner shape is born the size of nothing and grows with the drag
                 Some(k) if !k.freehand() && k != Kind::Point => {
                     let q = un(p);
@@ -1801,6 +1891,15 @@ impl Doc {
                     }
                 }
                 _ => {}
+            }
+        }
+        if let (Drag::Pencil(i), true) = (self.drag, resp.dragged()) {
+            // one sample every couple of pixels: the hand does not need more, and each
+            // one is a row in the exported table
+            if let Some(a) = self.anns.get_mut(i) {
+                if a.v.last().is_none_or(|l| (sp(l) - p).length() >= 2.0) {
+                    a.v.push(un(p));
+                }
             }
         }
         if let (Drag::Ann(i, v), true) = (self.drag, resp.dragged()) {
@@ -1845,6 +1944,21 @@ impl Doc {
             }
         }
         if resp.drag_stopped() {
+            if let Drag::Pencil(i) = self.drag {
+                let smooth = self.smooth;
+                match self.anns.get_mut(i) {
+                    // a click with the pencil is not a stroke
+                    Some(a) if a.v.len() < 2 => {
+                        self.anns.remove(i);
+                        self.sel = None;
+                    }
+                    Some(a) => {
+                        let px: Vec<egui::Pos2> = a.v.iter().map(&sp).collect();
+                        a.v = smooth_stroke(&px, smooth).iter().map(|&q| un(q)).collect();
+                    }
+                    None => {}
+                }
+            }
             // a tool click that never moved leaves a zero-size shape behind
             if let Drag::Ann(i, _) = self.drag {
                 if self
@@ -2005,7 +2119,7 @@ impl Doc {
                 Kind::Line => {
                     paint.line_segment([p[0], p[p.len() - 1]], stroke);
                 }
-                Kind::Path => {
+                Kind::Path | Kind::Pencil => {
                     paint.add(egui::Shape::line(p.clone(), stroke));
                 }
                 Kind::Rect => {
@@ -2284,7 +2398,9 @@ fn on_plane(a: &Ann, axis: usize, t: usize, cross: f32, dims: [usize; 3]) -> boo
 fn body(kind: Kind, p: &[egui::Pos2], q: egui::Pos2) -> bool {
     match kind {
         Kind::Point => (p[0] - q).length() <= 8.0,
-        Kind::Line | Kind::Path => p.windows(2).any(|w| seg_dist(q, w[0], w[1]) <= 6.0),
+        Kind::Line | Kind::Path | Kind::Pencil => {
+            p.windows(2).any(|w| seg_dist(q, w[0], w[1]) <= 6.0)
+        }
         Kind::Rect => bbox(p).contains(q),
         Kind::Ellipse => {
             let r = bbox(p);
@@ -2593,9 +2709,13 @@ impl App {
         }
         if self.ann_dock {
             egui::SidePanel::right("marks")
-                .default_width(420.0)
-                .width_range(380.0..=620.0)
-                .resizable(true)
+                // Fixed, not resizable: the striped table asks for the full width it is
+                // given *plus* its scrollbar, so any resizable panel grows by ~10 px the
+                // first time a mark appears — which slides the whole palette sideways
+                // under the cursor. The columns do not resize either, so there is
+                // nothing here a drag handle would buy.
+                .exact_width(440.0)
+                .resizable(false)
                 .show(ctx, |ui| self.ann_body(ui, ctx));
         } else {
             let mut open = true;
@@ -2627,18 +2747,23 @@ impl App {
         let dims = img.dims(0);
         let d = &mut self.docs[di];
 
+        let flat = d.mode == Mode::Two;
         ui.horizontal(|ui| {
-            for (k, glyph, tip) in TOOLS {
-                let sel = d.tool == k;
-                if ui
-                    .selectable_label(sel, iconed(glyph, on(sel, ACCENT), ""))
-                    .on_hover_text(tip)
-                    .clicked()
-                {
-                    d.finish();
-                    d.tool = if sel { None } else { k };
-                }
-            }
+            ui.add_enabled_ui(flat, |ui| {
+                ui.horizontal(|ui| {
+                    for (k, glyph, tip) in TOOLS {
+                        let sel = d.tool == k;
+                        if ui
+                            .selectable_label(sel, iconed(glyph, on(sel, ACCENT), ""))
+                            .on_hover_text(tip)
+                            .clicked()
+                        {
+                            d.finish();
+                            d.tool = if sel { None } else { k };
+                        }
+                    }
+                });
+            });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 let g = if dock {
                     ico::PUSH_PIN_SLASH
@@ -2658,17 +2783,37 @@ impl App {
                 }
             });
         });
-        ui.label(
-            RichText::new(d.hint().unwrap_or_else(|| {
-                "select — drag a mark to move it, a handle to reshape it".into()
-            }))
-            .small()
-            .color(if d.tool.is_some() {
-                AMBER
-            } else {
-                Color32::from_gray(140)
-            }),
-        );
+        if flat {
+            ui.label(
+                RichText::new(d.hint().unwrap_or_else(|| {
+                    "select — drag a mark to move it, a handle to reshape it".into()
+                }))
+                .small()
+                .color(if d.tool.is_some() {
+                    AMBER
+                } else {
+                    Color32::from_gray(140)
+                }),
+            );
+        } else {
+            // they are still drawn in Ortho, just not editable there
+            ui.label(
+                RichText::new("Marks are drawn in 2D — press 1 to go back.")
+                    .small()
+                    .color(AMBER),
+            );
+        }
+        if d.tool == Some(Kind::Pencil) {
+            ui.horizontal(|ui| {
+                ui.label("smoothing");
+                ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(60.0);
+                ui.add(egui::Slider::new(&mut d.smooth, 0.0..=8.0).suffix(" px"))
+                    .on_hover_text(
+                        "How far the finished stroke may stray from the samples: \
+                         thinned out, then rounded off. 0 keeps every sample.",
+                    );
+            });
+        }
         ui.separator();
 
         if d.anns.is_empty() {
@@ -2701,7 +2846,9 @@ impl App {
                 }
             };
             let (mut jump, mut kill, mut hov) = (None, None, None);
-            egui::ScrollArea::both()
+            // vertical only: `both()` reserves a horizontal scrollbar on top of a
+            // full-width viewport, which is 11 px the panel then has to grow by
+            egui::ScrollArea::vertical()
                 .max_height(320.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
@@ -3338,6 +3485,11 @@ impl App {
         self.mode = m;
         if let Some(i) = self.mode_target() {
             self.docs[i].mode = m;
+            // a tool that cannot draw here would only advertise itself for nothing
+            if m != Mode::Two {
+                self.docs[i].finish();
+                self.docs[i].tool = None;
+            }
         }
     }
 
@@ -3963,6 +4115,46 @@ mod tests {
             "{total} vs {}",
             area2(&c).abs() / 2.0
         );
+    }
+
+    /// A pencil stroke is hundreds of samples of a shaky hand. Thinning must not move
+    /// the ends or cross the tolerance it was given, and rounding must not either.
+    #[test]
+    fn smoothing_keeps_the_stroke_it_was_given() {
+        let pos = |x: f32, y: f32| egui::pos2(x, y);
+        // a straight run with jitter well under the tolerance collapses to its ends
+        let jitter: Vec<egui::Pos2> = (0..=20)
+            .map(|i| pos(i as f32 * 5.0, if i % 2 == 0 { 0.4 } else { -0.4 }))
+            .collect();
+        assert_eq!(simplify(&jitter, 1.0), vec![pos(0.0, 0.4), pos(100.0, 0.4)]);
+        // a real corner survives it
+        let corner = [pos(0.0, 0.0), pos(50.0, 40.0), pos(100.0, 0.0)];
+        assert_eq!(simplify(&corner, 1.0).len(), 3);
+        // nothing strays further than the tolerance from the line it replaced
+        let kept = simplify(&jitter, 1.0);
+        for p in &jitter {
+            let d = kept
+                .windows(2)
+                .map(|w| seg_dist(*p, w[0], w[1]))
+                .fold(f32::INFINITY, f32::min);
+            assert!(d <= 1.0, "{p:?} strayed {d}");
+        }
+
+        // Chaikin rounds the corner off but keeps both ends exactly
+        let round = chaikin(&corner);
+        assert_eq!((round[0], round[round.len() - 1]), (corner[0], corner[2]));
+        let angle = |p: &[egui::Pos2]| {
+            p.windows(3)
+                .map(|w| {
+                    let (a, b) = ((w[1] - w[0]).normalized(), (w[2] - w[1]).normalized());
+                    (a.x * b.x + a.y * b.y).clamp(-1.0, 1.0).acos()
+                })
+                .fold(0.0_f32, f32::max)
+        };
+        assert!(angle(&round) < angle(&corner), "the corner is still sharp");
+
+        // and the whole thing is a no-op at zero
+        assert_eq!(smooth_stroke(&jitter, 0.0), jitter);
     }
 
     /// Sorting the table must not renumber the marks: the export's `id` is a position

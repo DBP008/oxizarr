@@ -351,8 +351,14 @@ live there: `ann_input` runs *before* the pan/crosshair block and claims the dra
 runs after the paint callback, so marks sit on top of the pixels. `ann_input` **returns
 whether it took the click**, and the crosshair and `fit()` are guarded off on that plus
 a live tool — otherwise clicking a mark to select it also moves the crosshair. A mark
-is drawn only in the plane it was made on, so 2D and Ortho; the 3D view would need
-unprojection through `inv_vp` and a depth answer nothing else asks for.
+is drawn only in the plane it was made on.
+
+**Marking is 2D only.** `ann_input` returns immediately outside `Mode::Two`, and
+`set_mode` drops the live tool on the way out. Ortho would let you draw on three planes
+at once through one crosshair, and the volume view has no plane at all — it would need
+unprojection through `inv_vp` and a depth answer nothing else asks for. Marks are still
+*drawn* in Ortho's panels, just not editable there, and the pane greys its palette out
+and says so.
 
 **The host owns the marks.** An overlay doc's `slice()` never runs — `App::tiles`
 filters `overlay_on.is_none()` and overlays go through `draw_over` — so a mark owned by
@@ -367,6 +373,20 @@ distance is `|v[0][axis] - cross| * dims[2 - axis]`, in level-0 planes. Get the
 appear. `on_plane` is that distance under half a voxel and is what picking uses;
 drawing is looser by `FADE` (4 planes), painting neighbours as ghosts with
 `Color32::gamma_multiply` — `Color32` is premultiplied, so fading is never a new alpha.
+
+**The pencil** is a `Kind` of its own but exports as `"path"` — only the way it is
+drawn differs, so it sits last in `TOOLS` and `Kind::from_name` still resolves an
+imported `"path"` to `Path`. It collects a point every 2 screen pixels for as long as
+the button is down (`Drag::Pencil`), then on release runs `smooth_stroke`: RDP
+(`simplify`) to drop the samples that never strayed further than the slider's
+tolerance, then one Chaikin pass to round off what is left. Pixels, not normalised
+units, because that is what the stroke was drawn in and what it will be judged in. The
+slider is the tolerance, 0 keeps every sample, and a 60-sample shaky stroke comes back
+as a dozen vertices — which matters, since every vertex is a row in the export.
+
+**`Drag::on_mark` is the trap.** `slice` takes the drag back for panning unless the
+marks layer claims it, so every drag variant the marks own has to be in that one
+predicate. Miss one and the tool half-works: the stroke starts and the view pans.
 
 **Fills.** Fill first, outline over it; the alpha of `Ann::col` *is* the fill's, so one
 picker covers both and an unfilled shape is just alpha 0. `Shape::convex_polygon` is
@@ -458,7 +478,7 @@ second press parks the focus in the text field and the whole keyboard goes quiet
 | `1` `2` `3` | 2D / Ortho / 3D |
 | `F`, double-click | fit (`Doc::fit`: views and camera back to default) |
 | `Tab` | sidebar |
-| `A` | next mark tool; `Enter` closes a shape, `Esc` cancels, `Del` deletes |
+| `A` | next mark tool (2D only); `Enter` closes a shape, `Esc` cancels, `Del` deletes |
 | `Backspace` | drop the last polygon vertex, or delete the selected mark |
 | `Ctrl`+`Z` | undo the last change to the marks |
 | `Shift` / `Alt` + drag | square a shape off / grow it from its centre |
@@ -618,6 +638,7 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | `ngff::cached_volume_matches_the_load_it_replaces` | a volume-cache hit equals the load it stands in for, and a different quantisation range does not hit |
 | `ngff::roi_matches_the_full_read` | a streamed tile equals the same window of a full read |
 | `ngff::timepoint_picks_its_own_plane` | *(`#[ignore]`d, network)* `t` on a real tczyx store: two timepoints differ, and a tile matches the full read at that `t` |
+| `app::smoothing_keeps_the_stroke_it_was_given` | RDP keeps the ends and never strays past its tolerance, Chaikin rounds the corner without moving the ends, and zero is a no-op |
 | `app::sorting_the_table_does_not_renumber_the_marks` | the table sorts an index vec, so `export`'s ids survive a sort by size |
 | `app::annotations_land_where_they_were_drawn` | plane visibility and the fade distance with the `2 - axis` trap in them, the hit test picking a vertex over an edge and a fill over neither, and ear clipping covering a concave polygon exactly once |
 | `app::annotations_round_trip_through_json` | an exported table reads back as the same marks, in the same planes and colours, and its micron columns follow the voxel size — nulls when the store declares no unit |
