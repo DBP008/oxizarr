@@ -168,6 +168,10 @@ struct Doc {
     menu: Option<usize>,
     /// Where a two-corner drag began, so Alt can grow the shape about it.
     anchor: [f32; 3],
+    /// Set when an annotation was clicked outside 2D, and drained by `App::update`:
+    /// only `App` can switch the mode, since it owns the default for the next image
+    /// and an overlay follows its host.
+    want_2d: bool,
     /// How far a pencil stroke may stray from the hand that drew it, in the image's
     /// own units — so a stroke smooths the same way however far it is zoomed in.
     /// Set from the voxel size when the image opens, since a nanometre store and a
@@ -243,6 +247,7 @@ impl Doc {
             hover: None,
             menu: None,
             anchor: [0.0; 3],
+            want_2d: false,
             smooth: 0.0,
             undo: Default::default(),
         }
@@ -2143,17 +2148,36 @@ impl Doc {
         off: [f32; 2],
         scale: [f32; 2],
     ) -> bool {
-        // Annotations are a 2D business. Ortho's panels would let you draw on three planes
-        // at once through one crosshair, and the volume view has no plane at all — so
-        // outside 2D they are shown and nothing more.
-        if self.mode != Mode::Two {
-            return false;
-        }
         let (ha, va) = in_plane(axis);
         let (rw, rh) = (rect.width(), rect.height());
         let (cz, t, dims) = (self.cross[axis], self.t, self.dims().unwrap_or([1; 3]));
         let (sp, un) = plane_map(rect, axis, off, scale, cz);
         let on = |a: &Ann| on_plane(a, axis, t, cz, dims);
+
+        // Editing is a 2D business. Ortho's panels would let you draw on three planes
+        // at once through one crosshair, and the volume view has no plane at all — so
+        // outside 2D annotations are shown and nothing more. **Clicking one is the
+        // exception**: it is how you ask for the mode where it can be edited, and it
+        // lands on its plane and timepoint on the way, like the menu's "Go to".
+        if self.mode != Mode::Two {
+            // A *click*, never a drag: a drag out here is still Ortho's to pan and to
+            // move the crosshair with. And what is pickable is what is drawn, ghosts
+            // on nearby planes included — clicking something you can see and having
+            // nothing happen is the worse answer, and the jump puts you on its plane.
+            let seen = |a: &Ann| plane_dist(a, axis, t, cz, dims).is_some_and(|d| d < 0.5 + FADE);
+            let hit = resp
+                .clicked()
+                .then(|| resp.interact_pointer_pos())
+                .flatten()
+                .and_then(|p| pick(&self.anns, p, &sp, &seen));
+            if let Some((i, _)) = hit {
+                self.sel = Some(i);
+                (self.cross, self.t) = (self.anns[i].v[0], self.anns[i].t);
+                self.want_2d = true;
+                return true;
+            }
+            return false;
+        }
 
         // What the cursor is over, every frame — the table reads this too, so hovering
         // a annotation lights its row. Cleared once a frame in `update`, never here: the
@@ -3921,6 +3945,18 @@ impl eframe::App for App {
                 let rect = ui.max_rect();
                 self.tiles(ui, rect);
             });
+
+        // Clicking an annotation outside 2D asks for the mode it can be edited in.
+        // `tiles` has just made that image the active one, so `set_mode` lands on it.
+        // A loop, not `any`: that short-circuits, and would leave a second doc's flag
+        // set to fire a mode switch again next frame.
+        let mut want = false;
+        for d in &mut self.docs {
+            want |= std::mem::take(&mut d.want_2d);
+        }
+        if want {
+            self.set_mode(Mode::Two);
+        }
 
         self.sync_views(self.active);
         for d in &mut self.docs {
