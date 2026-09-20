@@ -402,6 +402,17 @@ Two pieces of geometry, both with a reason not to be the obvious thing:
   into the pixel it is hugging, which separates them and is invisible on screen.
   `app::a_diagonal_pinch_still_triangulates` is the guard.
 
+`ear_clip` now **always consumes the whole polygon**, which is the general form of that
+bug: it is handed outlines nobody checked — a stroke closed across itself, a pasted
+table, a traced region — and ear clipping is only defined on a *simple* one. Stopping
+at the first corner it cannot clip is the worst answer available, because the outline
+still paints and only the fill is wrong. So consecutive duplicate vertices are dropped
+up front, and a polygon with no ear left falls back to any convex corner, then to
+corner 0. Every arm removes one vertex, so it terminates in `n-2` triangles whatever it
+is given. A self-intersecting outline has no correct filling; what it gets is a
+complete one. The pinch nudge above is still the real fix — `dedup_by` only sees
+*consecutive* duplicates, and a pinch's two visits are far apart in the ring.
+
 A 942-vertex ring (a noisy blob 200 px across, the size the wand really traces) costs
 24 µs to trace and 2.2 ms to `ear_clip`, which runs every frame the polygon is on
 screen. That is the O(n²) ceiling already noted on `ear_clip`, and `Doc::smooth` is what
@@ -649,6 +660,7 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | `app::smoothing_keeps_the_stroke_it_was_given` | RDP keeps the ends and never strays past its tolerance, Chaikin rounds the corner without moving the ends, and zero is a no-op |
 | `app::sorting_the_table_does_not_renumber_the_marks` | the table sorts an index vec, so `export`'s ids survive a sort by size |
 | `app::annotations_land_where_they_were_drawn` | plane visibility and the fade distance with the `2 - axis` trap in them, the hit test picking a vertex over an edge and a fill over neither, and ear clipping covering a concave polygon exactly once |
+| `app::ear_clipping_finishes_whatever_it_is_given` | a duplicated vertex, a self-crossing bowtie, two points, four identical points and four collinear ones all terminate and consume the whole polygon |
 | `app::a_diagonal_pinch_still_triangulates` | a region touching itself diagonally comes back with no repeated vertex, so `ear_clip` covers it in `n-2` triangles instead of giving up and filling a wedge |
 | `app::wand_traces_the_region_it_filled` | the traced outline encloses exactly the pixels the fill took — area, and every pixel centre on the right side of it — over a concave region, a single pixel, and a diagonal touch that must stay two regions |
 | `app::annotations_round_trip_through_json` | an exported table reads back as the same annotations, in the same planes and colours, and its micron columns follow the voxel size — nulls when the store declares no unit |

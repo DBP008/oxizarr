@@ -1563,12 +1563,21 @@ fn in_tri(p: egui::Pos2, a: egui::Pos2, b: egui::Pos2, c: egui::Pos2) -> bool {
     cross(a, b, p) >= 0.0 && cross(b, c, p) >= 0.0 && cross(c, a, p) >= 0.0
 }
 
-/// Triangulates a simple polygon so it can be filled. `Shape::convex_polygon` is only
-/// correct while the polygon is convex, and an outline drawn around a cell usually is
-/// not.
+/// Triangulates a polygon so it can be filled. `Shape::convex_polygon` is only correct
+/// while the polygon is convex, and an outline drawn around a cell usually is not.
 ///
-// ponytail: O(n²) ear clipping, no hole support. Hand-drawn polygons are tens of
-// vertices; reach for a real tessellator only if that stops being true.
+/// **It always consumes the whole polygon.** Ear clipping is only defined on a *simple*
+/// one, and this is handed outlines nobody checked: a stroke closed across itself, a
+/// pasted table, a traced region. Stopping at the first corner it cannot clip is the
+/// worst answer available — the outline still paints, so the shape looks right and its
+/// fill is a couple of giant triangles across the middle of it, which reads as a
+/// rendering bug and is not one. So a degenerate corner is skipped, and a polygon with
+/// no ear left falls back to clipping the least bad corner rather than giving up. A
+/// self-intersecting outline has no correct filling; what it gets is a complete one.
+///
+// ponytail: O(n²) ear clipping, no hole support. A traced region runs to hundreds of
+// vertices and costs ~2 ms, which is per frame while it is on screen — `Doc::smooth` is
+// what keeps it off that. Reach for a real tessellator if it stops being enough.
 fn ear_clip(p: &[egui::Pos2]) -> Vec<[u32; 3]> {
     let n = p.len();
     if n < 3 {
@@ -1578,21 +1587,41 @@ fn ear_clip(p: &[egui::Pos2]) -> Vec<[u32; 3]> {
     if area2(p) < 0.0 {
         idx.reverse(); // work in one winding, so a convex corner is always cross > 0
     }
-    let mut out = Vec::with_capacity(n - 2);
+    // A repeated vertex is a corner with no ear, and one is enough to stall the whole
+    // triangulation — which is exactly how a diagonal pinch used to empty a fill.
+    // Indices are into `p`, so dropping one here costs nothing downstream.
+    idx.dedup_by(|a, b| (p[*a as usize] - p[*b as usize]).length() < 1e-6);
+    while idx.len() > 2 && (p[idx[0] as usize] - p[*idx.last().unwrap() as usize]).length() < 1e-6 {
+        idx.pop(); // the wrap-around pair, which `dedup_by` cannot see
+    }
+    let mut out = Vec::with_capacity(idx.len().saturating_sub(2));
     while idx.len() > 2 {
         let m = idx.len();
-        let ear = (0..m).find(|&i| {
+        let corner = |i: usize| {
             let (a, b, c) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
-            let (pa, pb, pc) = (p[a as usize], p[b as usize], p[c as usize]);
+            (p[a as usize], p[b as usize], p[c as usize])
+        };
+        let convex = |i: usize| {
+            let (pa, pb, pc) = corner(i);
             cross(pa, pb, pc) > 0.0
+        };
+        let ear = |i: usize| {
+            let (a, b, c) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+            let (pa, pb, pc) = corner(i);
+            convex(i)
                 && !idx
                     .iter()
                     .any(|&k| k != a && k != b && k != c && in_tri(p[k as usize], pa, pb, pc))
-        });
-        // no ear left means the outline crosses itself: fill what was found and stop
-        let Some(i) = ear else { break };
-        let m = idx.len();
-        out.push([idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]]);
+        };
+        // A real ear first. Failing that the outline crosses itself somewhere, so take
+        // any convex corner — the overlap is confined to where it already crossed.
+        // Failing even that every corner is reflex, which only a winding this function
+        // got wrong can produce: clip corner 0 to keep making progress. Each arm
+        // removes exactly one vertex, so this always terminates in n-2 triangles.
+        let i = (0..m).find(|&i| ear(i)).or_else(|| (0..m).find(|&i| convex(i)));
+        let i = i.unwrap_or(0);
+        let (a, b, c) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
+        out.push([a, b, c]);
         idx.remove(i);
     }
     out
@@ -4486,6 +4515,40 @@ mod tests {
         );
     }
 
+
+    /// `ear_clip` is handed outlines nobody checked — a stroke closed across itself, a
+    /// pasted table, a traced region. Whatever it gets, it has to consume the whole
+    /// polygon: stopping early leaves a perfect outline over a fill of giant triangles,
+    /// which reads as a rendering bug and is not one.
+    #[test]
+    fn ear_clipping_finishes_whatever_it_is_given() {
+        let sq = |v: &[(f32, f32)]| -> Vec<egui::Pos2> {
+            v.iter().map(|&(x, y)| egui::pos2(x, y)).collect()
+        };
+        let covered = |p: &[egui::Pos2]| -> f32 {
+            ear_clip(p)
+                .iter()
+                .map(|&[a, b, c]| cross(p[a as usize], p[b as usize], p[c as usize]).abs() / 2.0)
+                .sum()
+        };
+
+        // a repeated vertex is a corner with no ear, and one is enough to stall the lot
+        let dup = sq(&[(0., 0.), (2., 0.), (2., 0.), (2., 2.), (0., 2.)]);
+        assert_eq!(ear_clip(&dup).len(), 2, "the duplicate has to be dropped");
+        assert!((covered(&dup) - 4.0).abs() < 1e-3);
+
+        // an outline that crosses itself has no correct filling — but it gets a
+        // complete one, both lobes, rather than one lobe and a hole
+        let bow = sq(&[(0., 0.), (3., 2.), (3., 0.), (0., 2.)]);
+        assert_eq!(ear_clip(&bow).len(), 2, "both lobes, not one");
+        assert!(covered(&bow) > 1.0);
+
+        // and the degenerate cases return rather than spin
+        assert!(ear_clip(&sq(&[(0., 0.), (1., 1.)])).is_empty());
+        assert!(ear_clip(&sq(&[(0., 0.), (0., 0.), (0., 0.), (0., 0.)])).is_empty());
+        let line = sq(&[(0., 0.), (1., 0.), (2., 0.), (3., 0.)]);
+        assert_eq!(ear_clip(&line).len(), 2, "collinear still terminates");
+    }
 
     /// A pencil stroke is hundreds of samples of a shaky hand. Thinning must not move
     /// the ends or cross the tolerance it was given, and rounding must not either.
