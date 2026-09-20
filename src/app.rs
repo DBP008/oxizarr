@@ -862,24 +862,21 @@ impl Doc {
         let upp = fit / self.views[axis].zoom;
         let scale = [rw * upp / w.max(1e-6), rh * upp / h.max(1e-6)];
 
-        let plane = |p: egui::Pos2, off: [f32; 2]| {
-            [
-                off[0] + (p.x - rect.left()) / rw * scale[0],
-                off[1] + (p.y - rect.top()) / rh * scale[1],
-            ]
-        };
         let v = self.views[axis];
         let off0 = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
+        // screen -> normalised (z, y, x) through the same mapping the annotations use:
+        // a second copy of it here is how a annotation stops sitting where it was drawn
+        let (_, un0) = plane_map(rect, axis, off0, scale, self.cross[axis]);
 
         // annotations claim the drag first: with a tool live, or a annotation under the
         // cursor, a drag is drawing, not panning
         let took = self.ann_input(&resp, rect, axis, off0, scale);
         if resp.drag_started() && !self.drag.on_ann() {
             let near = resp.interact_pointer_pos().is_some_and(|p| {
-                let q = plane(p, off0);
+                let q = un0(p);
                 self.mode == Mode::Ortho
-                    && ((q[0] - self.cross[ha]).abs() / scale[0] * rw < 14.0
-                        || (q[1] - self.cross[va]).abs() / scale[1] * rh < 14.0)
+                    && ((q[ha] - self.cross[ha]).abs() / scale[0] * rw < 14.0
+                        || (q[va] - self.cross[va]).abs() / scale[1] * rh < 14.0)
             });
             self.drag = if near { Drag::Cross } else { Drag::Pan };
         }
@@ -898,6 +895,7 @@ impl Doc {
         }
         let v = self.views[axis];
         let off = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
+        let (_, un) = plane_map(rect, axis, off, scale, self.cross[axis]);
 
         let annotating = took || self.tool.is_some() || self.drag.on_ann();
         if resp.double_clicked() && !annotating {
@@ -909,9 +907,9 @@ impl Doc {
             !annotating && ((resp.dragged() && self.drag == Drag::Cross) || resp.clicked());
         if moving {
             if let Some(p) = resp.interact_pointer_pos() {
-                let q = plane(p, off);
-                self.cross[ha] = q[0].clamp(0.0, 1.0);
-                self.cross[va] = q[1].clamp(0.0, 1.0);
+                let q = un(p);
+                self.cross[ha] = q[ha].clamp(0.0, 1.0);
+                self.cross[va] = q[va].clamp(0.0, 1.0);
             }
         }
         self.placed[axis] = Placed {
@@ -948,11 +946,7 @@ impl Doc {
             scale_bar(ui, rect, upp, &ustr);
         }
         if let Some(p) = resp.hover_pos() {
-            let q = plane(p, off);
-            let mut n = [0.0f32; 3];
-            n[axis] = self.cross[axis];
-            n[ha] = q[0];
-            n[va] = q[1];
+            let n = un(p);
             if n.iter().all(|v| (0.0..=1.0).contains(v)) {
                 if let Some(txt) = self.probe(n) {
                     ui.painter().text(

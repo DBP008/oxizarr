@@ -174,12 +174,9 @@ pub struct Volume {
 /// scrubbing `t` back to a visited timepoint, or panning back to where you were, still
 /// paid the full zstd bill. `vols` holds the packed u8 result instead, which costs one
 /// memcpy to hand out.
-#[derive(Default)]
 pub struct Cache {
     chunks: Lru<Arc<Vec<u8>>>,
     vols: Lru<Arc<Volume>>,
-    /// Bumped on every touch; the entry holding the lowest one is the least recent.
-    tick: u64,
 }
 
 /// Cache budgets, in bytes: the top of the range the old `deviceMemory` scaling allowed,
@@ -190,23 +187,53 @@ pub struct Cache {
 const CHUNK_BUDGET: usize = 512 << 20;
 const VOL_BUDGET: usize = 384 << 20;
 
-/// One half of the cache: `(last touch, value, size in bytes)` per key.
-struct Lru<V> {
-    map: HashMap<String, (u64, V, usize)>,
-    bytes: usize,
-}
-
-impl<V> Default for Lru<V> {
+impl Default for Cache {
     fn default() -> Self {
-        Self {
-            map: HashMap::new(),
-            bytes: 0,
+        Cache {
+            chunks: Lru::new(CHUNK_BUDGET),
+            vols: Lru::new(VOL_BUDGET),
         }
     }
 }
 
+impl Cache {
+    /// Fill against budget for both halves, for the Dev panel.
+    pub fn dev_line(&self) -> String {
+        let mb = |b: usize| b >> 20;
+        format!(
+            "cache · chunks {}/{} MB · volumes {}/{} MB",
+            mb(self.chunks.bytes),
+            mb(self.chunks.budget),
+            mb(self.vols.bytes),
+            mb(self.vols.budget),
+        )
+    }
+}
+
+/// One half of the cache: `(last touch, value, size in bytes)` per key.
+struct Lru<V> {
+    map: HashMap<String, (u64, V, usize)>,
+    bytes: usize,
+    budget: usize,
+    /// Bumped on every touch; the entry holding the lowest one is the least recent.
+    tick: u64,
+}
+
 impl<V: Clone> Lru<V> {
-    fn get(&mut self, key: &str, tick: u64) -> Option<V> {
+    fn new(budget: usize) -> Self {
+        Self {
+            map: HashMap::new(),
+            bytes: 0,
+            budget,
+            tick: 0,
+        }
+    }
+
+    /// A hit counts as a use: prefetching neighbours would otherwise age out the
+    /// chunks the view is actually made of.
+    fn get(&mut self, key: &str) -> Option<V> {
+        self.tick += 1;
+        let tick = self.tick;
         let e = self.map.get_mut(key)?;
         e.0 = tick;
         Some(e.1.clone())
@@ -218,19 +245,20 @@ impl<V: Clone> Lru<V> {
     ///
     /// ponytail: sorts the keys on overflow instead of keeping a linked list. Eviction is
     /// rare and a load is thousands of times more expensive; revisit if it shows up.
-    fn insert(&mut self, key: String, v: V, size: usize, tick: u64, budget: usize) {
+    fn insert(&mut self, key: String, v: V, size: usize) {
+        self.tick += 1;
         self.bytes += size;
-        if let Some((_, _, old)) = self.map.insert(key, (tick, v, size)) {
+        if let Some((_, _, old)) = self.map.insert(key, (self.tick, v, size)) {
             self.bytes -= old;
         }
-        if self.bytes <= budget {
+        if self.bytes <= self.budget {
             return;
         }
         let mut by_age: Vec<(u64, String)> =
             self.map.iter().map(|(k, e)| (e.0, k.clone())).collect();
         by_age.sort_unstable();
         for (_, k) in by_age {
-            if self.bytes <= budget / 4 * 3 {
+            if self.bytes <= self.budget / 4 * 3 {
                 break;
             }
             if let Some((_, _, n)) = self.map.remove(&k) {
@@ -243,44 +271,6 @@ impl<V: Clone> Lru<V> {
     fn clear(&mut self) {
         self.map.clear();
         self.bytes = 0;
-    }
-}
-
-impl Cache {
-    /// A hit counts as a use: prefetching neighbours would otherwise age out the
-    /// chunks the view is actually made of.
-    fn get(&mut self, key: &str) -> Option<Arc<Vec<u8>>> {
-        self.tick += 1;
-        self.chunks.get(key, self.tick)
-    }
-
-    fn insert(&mut self, key: String, v: Arc<Vec<u8>>) {
-        self.tick += 1;
-        let n = v.len();
-        self.chunks.insert(key, v, n, self.tick, CHUNK_BUDGET);
-    }
-
-    fn get_vol(&mut self, key: &str) -> Option<Arc<Volume>> {
-        self.tick += 1;
-        self.vols.get(key, self.tick)
-    }
-
-    fn put_vol(&mut self, key: String, v: Arc<Volume>) {
-        self.tick += 1;
-        let n = v.data.len();
-        self.vols.insert(key, v, n, self.tick, VOL_BUDGET);
-    }
-
-    /// Fill against budget for both halves, for the Dev panel.
-    pub fn dev_line(&self) -> String {
-        let mb = |b: usize| b >> 20;
-        format!(
-            "cache · chunks {}/{} MB · volumes {}/{} MB",
-            mb(self.chunks.bytes),
-            mb(CHUNK_BUDGET),
-            mb(self.vols.bytes),
-            mb(VOL_BUDGET),
-        )
     }
 }
 
@@ -782,14 +772,14 @@ async fn cached_get(
     key: &str,
     span: Option<(i64, usize)>,
 ) -> Option<Arc<Vec<u8>>> {
-    if let Some(v) = cache.lock().unwrap().get(&ckey) {
+    if let Some(v) = cache.lock().unwrap().chunks.get(&ckey) {
         return Some(v);
     }
     let b = Arc::new(match span {
         None => store.get(key).await?,
         Some((off, len)) => store.get_range(key, off, len).await?,
     });
-    cache.lock().unwrap().insert(ckey, b.clone());
+    cache.lock().unwrap().chunks.insert(ckey, b.clone(), b.len());
     Some(b)
 }
 
@@ -816,7 +806,7 @@ async fn fetch_chunk(
     let whole = format!("{prefix}#{key}");
     let full = || cached_get(store, cache, whole.clone(), key, None);
     // a shard already in the cache beats any number of range requests
-    if let Some(v) = cache.lock().unwrap().get(&whole) {
+    if let Some(v) = cache.lock().unwrap().chunks.get(&whole) {
         return Some(Raw::Whole(v));
     }
     let Some(span) = a.index_span().filter(|_| a.worth_ranging(ci, want)) else {
@@ -838,7 +828,7 @@ async fn fetch_chunk(
     let mut miss: Vec<(usize, u64, u64)> = parts
         .iter()
         .copied()
-        .filter(|(s, ..)| cache.lock().unwrap().get(&format!("{whole}#{s}")).is_none())
+        .filter(|(s, ..)| cache.lock().unwrap().chunks.get(&format!("{whole}#{s}")).is_none())
         .collect();
     miss.sort_by_key(|p| p.1);
     // (first byte, last byte, the inner chunks it covers)
@@ -859,7 +849,8 @@ async fn fetch_chunk(
         for (s, off, len) in ps {
             let at = (off - lo) as usize;
             let b = Arc::new(buf.get(at..at + *len as usize)?.to_vec());
-            c.insert(format!("{w}#{s}"), b);
+            let n = b.len();
+            c.chunks.insert(format!("{w}#{s}"), b, n);
         }
         Some(())
     }))
@@ -871,7 +862,7 @@ async fn fetch_chunk(
     Some(Raw::Parts(
         parts
             .iter()
-            .filter_map(|(s, ..)| Some((*s, c.get(&format!("{whole}#{s}"))?)))
+            .filter_map(|(s, ..)| Some((*s, c.chunks.get(&format!("{whole}#{s}"))?)))
             .collect(),
     ))
 }
@@ -1008,7 +999,7 @@ pub async fn load_roi(
     // Same store, same image, same box: hand back the packed bytes. `fixed` has to
     // agree, since it is what the voxels were quantised against.
     let vk = format!("{}#{pre}#{roi:?}", store.name());
-    if let Some(v) = cache.lock().unwrap().get_vol(&vk) {
+    if let Some(v) = cache.lock().unwrap().vols.get(&vk) {
         if fixed.is_none_or(|f| f[..v.range.len().min(f.len())] == v.range[..]) {
             progress.store(100, Ordering::Relaxed);
             return Ok((v, "cached".into()));
@@ -1191,7 +1182,8 @@ pub async fn load_roi(
         range,
         bins,
     });
-    cache.lock().unwrap().put_vol(vk, v.clone());
+    let n = v.data.len();
+    cache.lock().unwrap().vols.insert(vk, v.clone(), n);
     Ok((v, timing))
 }
 
@@ -1647,16 +1639,16 @@ mod tests {
         let mb = Arc::new(vec![0u8; 8 << 20]);
         let n = CHUNK_BUDGET / mb.len(); // exactly on budget: nothing evicted yet
         for i in 0..n {
-            c.insert(format!("k{i}"), mb.clone());
+            c.chunks.insert(format!("k{i}"), mb.clone(), mb.len());
         }
         assert_eq!(c.chunks.map.len(), n);
-        c.get("k0").unwrap(); // k0 is now the newest, k1 the oldest
+        c.chunks.get("k0").unwrap(); // k0 is now the newest, k1 the oldest
         for i in n..n + 2 {
-            c.insert(format!("k{i}"), mb.clone());
+            c.chunks.insert(format!("k{i}"), mb.clone(), mb.len());
         }
         assert!(c.chunks.bytes <= CHUNK_BUDGET && c.chunks.bytes == c.chunks.map.len() * mb.len());
-        assert!(c.get("k0").is_some(), "the touched entry was evicted");
-        assert!(c.get("k1").is_none(), "the oldest entry survived");
-        assert!(c.get(&format!("k{}", n + 1)).is_some());
+        assert!(c.chunks.get("k0").is_some(), "the touched entry was evicted");
+        assert!(c.chunks.get("k1").is_none(), "the oldest entry survived");
+        assert!(c.chunks.get(&format!("k{}", n + 1)).is_some());
     }
 }
