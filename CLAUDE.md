@@ -358,6 +358,58 @@ drawn zoomed out. `ann_input` converts it through the viewport's zoom at
 `drag_stopped`, and `on_image` seeds it at two voxels, since a nanometre store and a
 micrometre one share no sensible default.
 
+### The magic wand
+
+`Kind::Wand` is a **tool, never an annotation**: it commits `Kind::Polygon`, so nothing
+downstream — the hit test, the table, `size_of`, the export, napari — learns a new
+shape. `Kind::Wand.name()` is `"polygon"` and it sits *after* `Kind::Polygon` in
+`TOOLS`, so `from_name` still resolves an imported `"polygon"` to the real one. The
+arms that answer for `Wand` in `body`, `size_of` and `ann_draw` are unreachable and
+exist only to keep the matches exhaustive.
+
+`Doc::wand` floods **the volume already in memory** — `Doc::base`, first channel with
+`on` set, at whatever pyramid level was loaded — so a click costs no network, and an
+outline traced zoomed out is coarser than the same one traced zoomed in. Alt-click on a
+channel's eye already solos it, so that is how the wand is aimed; no new state. A label
+image needs no special case: its byte *is* the id, so tolerance 0 fills exactly one cell.
+
+The press sets the seed (`Doc::anchor`, reused), and dragging away from it opens the
+tolerance — ~200 px to the whole 0..255 range. Every frame of that drag calls
+`Doc::apply_wand`, which truncates `anns` back to where the wand started and floods
+again, so the preview and the committed result are one code path and a `Shift` held
+mid-drag switches to global without releasing. `Drag::Wand(n)` carries that index and
+is in `Drag::on_ann`, or `slice` takes the drag back for panning halfway through.
+
+The fill is **clamped to the visible box** — a region you cannot see is not one you
+meant to select, and it bounds the per-frame work to pixels on screen.
+
+Two pieces of geometry, both with a reason not to be the obvious thing:
+
+* **`fill_from` is 4-connected, not 8.** With 8 the fill leaks through a diagonal
+  touch, and the trace below assumes a component whose boundary is a single loop.
+* **`trace` walks the cracks between pixels, not the pixels.** A centre trace doubles
+  back over a one-pixel-wide arm; a crack walk closes cleanly and lands the outline on
+  the pixel edge you can see rather than half a pixel inside it. It sets off from the
+  component's first pixel in raster order — the pixel above that one is empty, which is
+  what lets the walk start rightwards with the region on its right, the invariant every
+  turn preserves. The outline is then thinned by `Doc::smooth`, the same tolerance the
+  pencil uses, converted into grid units — otherwise a staircase exports a row per pixel.
+* **A diagonal self-touch is walked through the same corner twice**, and left as one
+  point it pinches the ring. A pinched ring has no ear *anywhere*, so `ear_clip` gives
+  up on its first pass and the fill comes out as two giant triangles across the whole
+  shape — while the outline paints perfectly, which is what makes it look like a
+  rendering bug rather than a geometry one. `trace` nudges each visit a quarter pixel
+  into the pixel it is hugging, which separates them and is invisible on screen.
+  `app::a_diagonal_pinch_still_triangulates` is the guard.
+
+A 942-vertex ring (a noisy blob 200 px across, the size the wand really traces) costs
+24 µs to trace and 2.2 ms to `ear_clip`, which runs every frame the polygon is on
+screen. That is the O(n²) ceiling already noted on `ear_clip`, and `Doc::smooth` is what
+keeps `n` off it.
+
+Deliberately not done: 3D wand (flood the volume, not the plane), a mask `Kind` that
+keeps the pixels rather than an outline, holes.
+
 Three traps, none of them local to the function that trips over them:
 
 * **`plane_dist` and `2 - axis`.** `dims` is (x, y, z) and view order is its reverse,
@@ -437,6 +489,7 @@ second press parks the focus in the text field and the whole keyboard goes quiet
 | `Shift`+`Del` / `Backspace` | drop the vertex under the cursor |
 | `Ctrl`+`Z` | undo the last change to the annotations |
 | `Shift` / `Alt` + drag | square a shape off / grow it from its centre |
+| wand: drag / `Shift` | widen the tolerance / take every matching region in view |
 | right-click | menu for the annotation under the cursor |
 
 z and t both go through `Doc::nudge_z` / `nudge_t`, which move level-0 indices; the
@@ -596,6 +649,8 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | `app::smoothing_keeps_the_stroke_it_was_given` | RDP keeps the ends and never strays past its tolerance, Chaikin rounds the corner without moving the ends, and zero is a no-op |
 | `app::sorting_the_table_does_not_renumber_the_marks` | the table sorts an index vec, so `export`'s ids survive a sort by size |
 | `app::annotations_land_where_they_were_drawn` | plane visibility and the fade distance with the `2 - axis` trap in them, the hit test picking a vertex over an edge and a fill over neither, and ear clipping covering a concave polygon exactly once |
+| `app::a_diagonal_pinch_still_triangulates` | a region touching itself diagonally comes back with no repeated vertex, so `ear_clip` covers it in `n-2` triangles instead of giving up and filling a wedge |
+| `app::wand_traces_the_region_it_filled` | the traced outline encloses exactly the pixels the fill took — area, and every pixel centre on the right side of it — over a concave region, a single pixel, and a diagonal touch that must stay two regions |
 | `app::annotations_round_trip_through_json` | an exported table reads back as the same annotations, in the same planes and colours, and its micron columns follow the voxel size — nulls when the store declares no unit |
 | `ngff::place_lands_every_voxel_where_the_full_array_has_it` | `Acc::place`'s row copies, over a full tczyx grid with a pinned axis and chunks clipping at every edge — at `zstep` 1, 2 and 3, so a step has to keep its phase across a chunk boundary |
 

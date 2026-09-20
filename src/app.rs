@@ -67,13 +67,16 @@ enum Drag {
     Ann(usize, Option<usize>),
     /// A pencil stroke, collecting points for as long as the button is down.
     Pencil(usize),
+    /// A wand click being widened. The index is where its polygons start in `anns`:
+    /// every frame of the drag throws them away and floods again.
+    Wand(usize),
 }
 
 impl Drag {
     /// Is the annotations layer holding this drag? Miss a variant here and `slice` takes the
     /// drag back for panning halfway through a stroke.
     fn on_ann(self) -> bool {
-        matches!(self, Drag::Ann(..) | Drag::Pencil(..))
+        matches!(self, Drag::Ann(..) | Drag::Pencil(..) | Drag::Wand(..))
     }
 }
 
@@ -1434,12 +1437,16 @@ enum Kind {
     /// A stroke dragged freehand. It *is* a path — that is what it exports as — and
     /// only the way it is drawn differs.
     Pencil,
+    /// The magic wand. A tool, never a annotation: what it commits is a `Polygon`, so
+    /// no `Ann` ever carries this kind and the arms that answer for it below are only
+    /// there to keep the matches exhaustive.
+    Wand,
 }
 
 /// The tool palette, in the order `A` cycles through it. `None` is select. The third
 /// field is what the tool does next: the palette shows it on hover and `Doc::hint`
 /// shows it under the palette, so the two can never drift apart.
-const TOOLS: [(Option<Kind>, &str, &str); 8] = [
+const TOOLS: [(Option<Kind>, &str, &str); 9] = [
     (
         None,
         ico::CURSOR,
@@ -1471,6 +1478,12 @@ const TOOLS: [(Option<Kind>, &str, &str); 8] = [
         ico::POLYGON,
         "polygon — click each vertex · Enter closes · Backspace drops one · Esc cancels",
     ),
+    // after `Polygon`, so `from_name` still resolves an imported "polygon" to `Polygon`
+    (
+        Some(Kind::Wand),
+        ico::MAGIC_WAND,
+        "wand — click a region · drag out to widen the tolerance · Shift takes every match in view",
+    ),
     // last, so `from_name` still resolves an imported "path" to `Path`
     (
         Some(Kind::Pencil),
@@ -1490,7 +1503,7 @@ impl Kind {
             Kind::Path | Kind::Pencil => "path",
             Kind::Rect => "rectangle",
             Kind::Ellipse => "ellipse",
-            Kind::Polygon => "polygon",
+            Kind::Polygon | Kind::Wand => "polygon",
         }
     }
     fn from_name(s: &str) -> Option<Kind> {
@@ -1681,7 +1694,7 @@ fn size_of(a: &Ann, e: [f32; 3]) -> Option<(f64, bool)> {
             let (w, h) = span(&p);
             Some((std::f64::consts::PI / 4.0 * w * h, false))
         }
-        Kind::Polygon => Some((
+        Kind::Polygon | Kind::Wand => Some((
             (0..p.len())
                 .map(|i| {
                     let (a, b) = (p[i], p[(i + 1) % p.len()]);
@@ -1706,6 +1719,91 @@ fn measure(a: &Ann, e: [f32; 3], unit: &str) -> String {
         }
         Some((v, false)) => format!("{} {unit}²", fmt(v)),
     }
+}
+
+/// Marks the 4-connected component of `s` in `hit` into `out`. 4-connected, not 8:
+/// with 8 the fill leaks through a diagonal touch, and the crack trace below assumes
+/// a component whose boundary is a single loop.
+fn fill_from(hit: &[bool], w: usize, h: usize, s: usize, out: &mut [bool]) {
+    let mut stack = vec![s];
+    out[s] = true;
+    while let Some(i) = stack.pop() {
+        let (x, y) = (i % w, i / w);
+        let mut step = |j: usize, stack: &mut Vec<usize>| {
+            if hit[j] && !out[j] {
+                out[j] = true;
+                stack.push(j);
+            }
+        };
+        if x > 0 {
+            step(i - 1, &mut stack);
+        }
+        if x + 1 < w {
+            step(i + 1, &mut stack);
+        }
+        if y > 0 {
+            step(i - w, &mut stack);
+        }
+        if y + 1 < h {
+            step(i + w, &mut stack);
+        }
+    }
+}
+
+/// Traces one component's outline as a closed loop of pixel *corners*.
+///
+/// It walks the cracks between filled and empty pixels rather than the filled pixels
+/// themselves: a crack walk is exact on a one-pixel-wide arm, where a centre trace
+/// doubles back over itself, and it lands the outline on the pixel edge you can see
+/// rather than half a pixel inside it. `start` must be the component's first pixel in
+/// raster order, so the pixel above it is empty and the walk can set off rightwards
+/// with the region on its right — the invariant every turn below preserves.
+fn trace(mask: &[bool], w: usize, h: usize, start: usize) -> Vec<egui::Pos2> {
+    let at = |x: i64, y: i64| {
+        x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && mask[y as usize * w + x as usize]
+    };
+    let (mut cx, mut cy) = ((start % w) as i64, (start / w) as i64);
+    let (mut dx, mut dy) = (1i64, 0i64);
+    let (sx, sy) = (cx, cy);
+    let mut out = Vec::new();
+    // every crack is walked at most once in each direction, plus a turn per corner
+    for _ in 0..8 * w * h + 8 {
+        // the two pixels either side of the edge about to be walked, as the midpoint
+        // of that edge stepped half a pixel left and right of the direction of travel
+        let l = at((2 * cx + dx + dy).div_euclid(2), (2 * cy + dy - dx).div_euclid(2));
+        let r = at((2 * cx + dx - dy).div_euclid(2), (2 * cy + dy + dx).div_euclid(2));
+        if !r || l {
+            // nothing to hug on the right: turn right. Filled on both sides: the
+            // boundary swings left.
+            let (nx, ny) = if !r { (-dy, dx) } else { (dy, -dx) };
+            // A corner where the component touches itself only diagonally is walked
+            // **twice**, and two visits at the same point pinch the ring. A pinched
+            // ring has no ear anywhere, so `ear_clip` gives up on the first pass and
+            // the fill comes out as a couple of giant triangles across the whole
+            // shape — the outline looks perfect and the fill is nonsense. Nudge each
+            // visit a quarter pixel into the pixel it is hugging and the two separate.
+            let (p00, p10) = (at(cx - 1, cy - 1), at(cx, cy - 1));
+            let (p01, p11) = (at(cx - 1, cy), at(cx, cy));
+            let pinch = (p00 && p11 && !p10 && !p01) || (p10 && p01 && !p00 && !p11);
+            // the pixel the outgoing edge hugs on its right
+            let (hx, hy) = (
+                (2 * cx + nx - ny).div_euclid(2),
+                (2 * cy + ny + nx).div_euclid(2),
+            );
+            let k = if pinch { 0.5 } else { 0.0 };
+            out.push(egui::pos2(
+                cx as f32 + k * (hx as f32 + 0.5 - cx as f32),
+                cy as f32 + k * (hy as f32 + 0.5 - cy as f32),
+            ));
+            (dx, dy) = (nx, ny);
+        } else {
+            (cx, cy) = (cx + dx, cy + dy);
+        }
+        if (cx, cy, dx, dy) == (sx, sy, 1, 0) {
+            break;
+        }
+    }
+    out
 }
 
 /// The two-way mapping between a vertex and the screen for one slice viewport, from
@@ -1796,6 +1894,172 @@ impl Doc {
         self.anns[i].kind = kind;
     }
 
+    /// The magic wand: flood the plane on screen out from `seed` and hand back what it
+    /// filled, as closed outlines in normalised (z, y, x) — polygons, so nothing
+    /// downstream has to learn a new shape.
+    ///
+    /// It floods the volume already in memory (`Doc::base`, first visible channel), at
+    /// whatever pyramid level that was loaded from, so a click costs no network and an
+    /// outline traced zoomed out is coarser than the same one traced zoomed in. `tol`
+    /// is in quantised intensity units, the same byte the probe reads back, which is
+    /// also why a label image needs no special case: its byte *is* the id, so tolerance
+    /// 0 fills exactly one cell.
+    fn wand(
+        &self,
+        seed: [f32; 3],
+        axis: usize,
+        tol: u8,
+        global: bool,
+        off: [f32; 2],
+        scale: [f32; 2],
+    ) -> Vec<Vec<[f32; 3]>> {
+        let (Some(v), Some(img)) = (self.base.as_ref(), self.img.as_ref()) else {
+            return vec![];
+        };
+        // whichever channel is on is the one being looked at, and alt-click already
+        // solos one — so the existing gesture is how the wand is aimed
+        let ch = img
+            .channels
+            .iter()
+            .position(|c| c.on)
+            .unwrap_or(0)
+            .min(v.nc.saturating_sub(1));
+        let lvl = img.dims(v.roi.level); // (x, y, z)
+        // ROI axis order is (x, y, z); view order is its reverse
+        let (ha, va) = in_plane(axis);
+        let (u, wx, f) = (2 - ha, 2 - va, 2 - axis);
+        // a ROI axis' local extent and stride: only z is ever sampled sparsely
+        let stride = |a: usize| if a == 2 { v.roi.zstep } else { 1 };
+        let extent = |a: usize| if a == 2 { v.roi.nz() } else { v.roi.size[a] };
+        // normalised -> local sample index on ROI axis `a`, or None outside the box
+        let local = |a: usize, n: f32| -> Option<usize> {
+            let g = (n * lvl[a] as f32) as i64;
+            let o = v.roi.origin[a] as i64;
+            (g >= o && g < o + v.roi.size[a] as i64)
+                .then(|| ((g - o) as usize / stride(a)).min(extent(a).saturating_sub(1)))
+        };
+        let Some(plane) = local(f, seed[axis]) else {
+            return vec![];
+        };
+
+        // The fill is clamped to what the viewport shows. A region you cannot see is
+        // not one you meant to select, and it bounds the work to pixels-on-screen —
+        // this runs every frame of the drag that sets the tolerance.
+        //
+        // ponytail: clamped to the visible box. Lift it to the whole plane only if a
+        // wand ever has to reach off-screen.
+        let span = |a: usize, lo: f32, hi: f32| {
+            let n = extent(a);
+            let p = |x: f32| {
+                let g = (x * lvl[a] as f32) as i64 - v.roi.origin[a] as i64;
+                (g.max(0) as usize / stride(a)).min(n)
+            };
+            (p(lo.min(hi)), p(lo.max(hi)).max(p(lo.min(hi)) + 1).min(n))
+        };
+        let (u0, u1) = span(u, off[0], off[0] + scale[0]);
+        let (w0, w1) = span(wx, off[1], off[1] + scale[1]);
+        let (bw, bh) = (u1.saturating_sub(u0), w1.saturating_sub(w0));
+        let (Some(su), Some(sw)) = (local(u, seed[ha]), local(wx, seed[va])) else {
+            return vec![];
+        };
+        if bw == 0 || bh == 0 || su < u0 || su >= u1 || sw < w0 || sw >= w1 {
+            return vec![];
+        }
+
+        // lift the visible patch out of the volume once: the fill and the trace then
+        // index a plain w*h grid instead of unpacking the interleaved layout per probe
+        let (sx, sy) = (v.roi.size[0], v.roi.size[1]);
+        let mut px = vec![0u8; bw * bh];
+        let mut c = [0usize; 3];
+        c[f] = plane;
+        for j in 0..bh {
+            c[wx] = w0 + j;
+            for i in 0..bw {
+                c[u] = u0 + i;
+                let k = (c[2] * v.nc + ch) * sx * sy + c[1] * sx + c[0];
+                px[j * bw + i] = v.data.get(k).copied().unwrap_or(0);
+            }
+        }
+
+        let val = px[(sw - w0) * bw + (su - u0)] as i32;
+        let hit: Vec<bool> = px
+            .iter()
+            .map(|&b| (b as i32 - val).abs() <= tol as i32)
+            .collect();
+        let si = (sw - w0) * bw + (su - u0);
+
+        // contiguous is the component under the cursor; global is every component that
+        // matches, which is what makes one click able to take all the nuclei in view
+        let mut seen = vec![false; hit.len()];
+        let mut out = Vec::new();
+        let starts: Vec<usize> = if global {
+            (0..hit.len()).filter(|&i| hit[i]).collect()
+        } else {
+            vec![si]
+        };
+        // the outline is thinned in the image's own units, the same tolerance the
+        // pencil uses, so a traced staircase does not export a row per pixel
+        let eps = self.smooth
+            / (stride(u) as f32 * img.dims(0)[u] as f32 / lvl[u].max(1) as f32).max(1e-6);
+        for s in starts {
+            // ponytail: 64 regions a click, each with its own mask. Plenty for a field
+            // of cells; label the components in one pass if that ever stops being true.
+            if !hit[s] || seen[s] || out.len() >= 64 {
+                continue;
+            }
+            let mut comp = vec![false; hit.len()];
+            fill_from(&hit, bw, bh, s, &mut comp);
+            for (a, b) in seen.iter_mut().zip(&comp) {
+                *a |= *b;
+            }
+            let Some(top) = comp.iter().position(|&b| b) else {
+                continue;
+            };
+            let ring = simplify(&trace(&comp, bw, bh, top), eps);
+            if ring.len() < 3 {
+                continue;
+            }
+            out.push(
+                ring.iter()
+                    .map(|q| {
+                        // grid corner -> local sample -> level index -> normalised
+                        let mut n = seed;
+                        let g = |a: usize, lo: usize, x: f32| {
+                            (v.roi.origin[a] as f32 + (lo as f32 + x) * stride(a) as f32)
+                                / lvl[a].max(1) as f32
+                        };
+                        n[ha] = g(u, u0, q.x);
+                        n[va] = g(wx, w0, q.y);
+                        n
+                    })
+                    .collect(),
+            );
+        }
+        out
+    }
+
+    /// Replaces everything from `n` on with what the wand finds now. The live preview
+    /// during a drag and the click that commits it are the same call, so what you let
+    /// go of is exactly what you were shown.
+    #[allow(clippy::too_many_arguments)]
+    fn apply_wand(
+        &mut self,
+        n: usize,
+        seed: [f32; 3],
+        axis: usize,
+        tol: u8,
+        global: bool,
+        off: [f32; 2],
+        scale: [f32; 2],
+    ) {
+        self.anns.truncate(n);
+        for v in self.wand(seed, axis, tol, global, off, scale) {
+            let m = self.anns.len();
+            self.anns.push(Ann::new(Kind::Polygon, v, axis, self.t, m));
+        }
+        self.sel = (self.anns.len() > n).then(|| self.anns.len() - 1);
+    }
+
     /// Annotation input for one slice viewport. `off`/`scale` are the plane mapping
     /// `slice` computed; everything here is in normalised view coords (z, y, x).
     /// Returns true if the annotations took the click, so the crosshair leaves it alone.
@@ -1866,6 +2130,12 @@ impl Doc {
                     self.sel = Some(n);
                     self.drag = Drag::Pencil(n);
                 }
+                // the press picks the seed; the drag away from it is the tolerance
+                Some(Kind::Wand) => {
+                    self.undo_point();
+                    self.anchor = un(p);
+                    self.drag = Drag::Wand(self.anns.len());
+                }
                 // a two-corner shape is born the size of nothing and grows with the drag
                 Some(k) if !k.freehand() && k != Kind::Point => {
                     let q = un(p);
@@ -1894,6 +2164,14 @@ impl Doc {
                     a.v.push(un(p));
                 }
             }
+        }
+        if let (Drag::Wand(n), true) = (self.drag, resp.dragged()) {
+            // how far the cursor has been pulled off the seed, in quantised intensity
+            // units: ~200 px of drag opens the tolerance to the whole range
+            let seed = self.anchor;
+            let tol = ((sp(&seed) - p).length() * 1.25).min(255.0) as u8;
+            let global = resp.ctx.input(|i| i.modifiers.shift);
+            self.apply_wand(n, seed, axis, tol, global, off, scale);
         }
         if let (Drag::Ann(i, v), true) = (self.drag, resp.dragged()) {
             let q = un(p);
@@ -1990,6 +2268,12 @@ impl Doc {
             let q = un(p);
             match self.draw {
                 Some(i) => self.anns[i].v.push(q),
+                None if k == Kind::Wand => {
+                    // a click that never moved is the wand at zero tolerance
+                    self.undo_point();
+                    let global = resp.ctx.input(|i| i.modifiers.shift);
+                    self.apply_wand(self.anns.len(), q, axis, 0, global, off, scale);
+                }
                 None => {
                     if k == Kind::Point || k.freehand() {
                         self.undo_point();
@@ -2137,7 +2421,7 @@ impl Doc {
                         stroke,
                     ));
                 }
-                Kind::Polygon => {
+                Kind::Polygon | Kind::Wand => {
                     let mut mesh = egui::Mesh::default();
                     for &v in &p {
                         mesh.colored_vertex(v, fill);
@@ -2404,7 +2688,7 @@ fn body(kind: Kind, p: &[egui::Pos2], q: egui::Pos2) -> bool {
                 + ((q.y - c.y) / h.y.abs().max(1e-3)).powi(2)
                 <= 1.0
         }
-        Kind::Polygon => inside(q, p),
+        Kind::Polygon | Kind::Wand => inside(q, p),
     }
 }
 
@@ -2629,7 +2913,7 @@ impl App {
     /// The keyboard vocabulary, in a window like Dev's. Everything here is also in
     /// `App::keys` — if the two disagree, `keys` is the one that is right.
     fn help_panel(&mut self, ctx: &egui::Context) {
-        const KEYS: [(&str, &str); 21] = [
+        const KEYS: [(&str, &str); 22] = [
             ("Shift + wheel", "z, one plane at a time"),
             ("Ctrl / Alt + wheel", "t, one timepoint at a time"),
             ("↑  .  /  ↓  ,", "z one plane forward / back"),
@@ -2646,6 +2930,10 @@ impl App {
                 "open the store URL on the clipboard, or paste annotations",
             ),
             ("A", "next annotation tool"),
+            (
+                "wand: drag / Shift",
+                "widen the tolerance / take every matching region in view",
+            ),
             (
                 "Enter",
                 "close the shape being drawn, or the selected stroke",
@@ -4098,6 +4386,106 @@ mod tests {
             area2(&c).abs() / 2.0
         );
     }
+
+    /// The wand's outline has to be the region it filled — exactly, not nearly. The
+    /// area is the pixel count, every filled pixel is inside the ring and every empty
+    /// one is outside, and a diagonal touch is two regions, not one.
+    #[test]
+    fn wand_traces_the_region_it_filled() {
+        // 6x6, a concave L with a hole-free notch and a pixel touching only at a corner
+        let g = [
+            "......", //
+            ".###..",
+            ".#....",
+            ".###..",
+            "....#.",
+            "......",
+        ];
+        let (w, h) = (6, 6);
+        let hit: Vec<bool> = g.iter().flat_map(|r| r.bytes().map(|b| b == b'#')).collect();
+        assert_eq!(hit.len(), w * h);
+
+        let mut comp = vec![false; w * h];
+        fill_from(&hit, w, h, 1 + w, &mut comp); // seed the L
+        assert_eq!(comp.iter().filter(|&&b| b).count(), 7, "L is 7 pixels");
+        assert!(!comp[4 + 4 * w], "a diagonal touch is not connected");
+
+        let ring = trace(&comp, w, h, comp.iter().position(|&b| b).unwrap());
+        assert!(
+            (area2(&ring).abs() / 2.0 - 7.0).abs() < 1e-3,
+            "the outline encloses exactly the pixels it filled, got {}",
+            area2(&ring).abs() / 2.0
+        );
+        for j in 0..h {
+            for i in 0..w {
+                // pixel centres, which is where the ring's corners never land
+                let c = egui::pos2(i as f32 + 0.5, j as f32 + 0.5);
+                assert_eq!(
+                    inside(c, &ring),
+                    comp[j * w + i],
+                    "pixel ({i}, {j}) on the wrong side of the outline"
+                );
+            }
+        }
+
+        // and a single pixel still closes into a square, not a degenerate line
+        let mut one = vec![false; w * h];
+        fill_from(&hit, w, h, 4 + 4 * w, &mut one);
+        let ring = trace(&one, w, h, 4 + 4 * w);
+        assert_eq!(ring.len(), 4);
+        assert!((area2(&ring).abs() / 2.0 - 1.0).abs() < 1e-3);
+    }
+
+    /// A region that touches itself only diagonally is walked through the same corner
+    /// twice. Left as one point it pinches the ring, `ear_clip` finds no ear anywhere
+    /// and gives up, and the outline paints perfectly over a fill of giant triangles.
+    /// So the ring has to come back with no repeated vertex, and it has to triangulate
+    /// completely.
+    #[test]
+    fn a_diagonal_pinch_still_triangulates() {
+        // a C bent round until its two ends meet at one corner, diagonally
+        let g = [
+            "......", //
+            "##....",
+            "#.#...",
+            "###...",
+            "......",
+            "......",
+        ];
+        let (w, h) = (6, 6);
+        let hit: Vec<bool> = g.iter().flat_map(|r| r.bytes().map(|b| b == b'#')).collect();
+        let s = hit.iter().position(|&b| b).unwrap();
+        let mut comp = vec![false; w * h];
+        fill_from(&hit, w, h, s, &mut comp);
+        assert_eq!(comp.iter().filter(|&&b| b).count(), 7, "one component");
+
+        let ring = trace(&comp, w, h, s);
+        for i in 0..ring.len() {
+            for j in i + 1..ring.len() {
+                assert!(
+                    (ring[i] - ring[j]).length() > 1e-4,
+                    "vertices {i} and {j} are the same point: the ring is pinched"
+                );
+            }
+        }
+        // ear clipping covers a polygon of n vertices in exactly n-2 triangles, and
+        // their areas have to add back up to the ring's
+        let tris = ear_clip(&ring);
+        assert_eq!(tris.len(), ring.len() - 2, "ear clipping gave up early");
+        let covered: f32 = tris
+            .iter()
+            .map(|&[a, b, c]| {
+                let (a, b, c) = (ring[a as usize], ring[b as usize], ring[c as usize]);
+                cross(a, b, c).abs() / 2.0
+            })
+            .sum();
+        assert!(
+            (covered - area2(&ring).abs() / 2.0).abs() < 1e-3,
+            "triangles cover {covered}, ring is {}",
+            area2(&ring).abs() / 2.0
+        );
+    }
+
 
     /// A pencil stroke is hundreds of samples of a shaky hand. Thinning must not move
     /// the ends or cross the tolerance it was given, and rounding must not either.
