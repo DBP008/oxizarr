@@ -338,7 +338,6 @@ impl Doc {
     /// coordinates in (z, y, x) order. `None` once there is nothing loaded to read.
     fn probe(&self, n: [f32; 3]) -> Option<String> {
         let img = self.img.as_ref()?;
-        let v = self.base.as_ref()?;
         let dims = img.dims(0);
         let vox = img.voxel(0); // (z, y, x), in `unit`s
         let unit = unit(&img.unit());
@@ -350,30 +349,42 @@ impl Doc {
             let (p, u) = rescale((idx[a] as f32 * vox[2 - a]) as f64, &unit);
             out += &format!("{name} {} {u}  ", fmt(p));
         }
-        // the same point in the loaded box, which is a level and possibly z-strided
-        let l = img.dims(v.roi.level);
-        let mut c = [0usize; 3];
-        for a in 0..3 {
-            let g = ((n[2 - a] * l[a] as f32) as usize).min(l[a].saturating_sub(1));
-            let o = v.roi.origin[a];
-            if g < o || g >= o + v.roi.size[a] {
-                return Some(out); // outside the loaded box: position only
+        // the same point in one loaded box, which is a level and possibly z-strided.
+        // `detail` first where it reaches, as the shader and the wand both do: zoomed
+        // in, the overview's value is a blockier answer than the pixel under the cursor
+        let read = |v: &Volume| {
+            let l = img.dims(v.roi.level);
+            let mut c = [0usize; 3];
+            for a in 0..3 {
+                let g = ((n[2 - a] * l[a] as f32) as usize).min(l[a].saturating_sub(1));
+                let o = v.roi.origin[a];
+                if g < o || g >= o + v.roi.size[a] {
+                    return None; // outside this box; the caller tries the next one
+                }
+                c[a] = if a == 2 { (g - o) / v.roi.zstep } else { g - o };
             }
-            c[a] = if a == 2 { (g - o) / v.roi.zstep } else { g - o };
-        }
-        let (sx, sy) = (v.roi.size[0], v.roi.size[1]);
-        for ch in 0..v.nc {
-            let i = (c[2] * v.nc + ch) * sx * sy + c[1] * sx + c[0];
-            let Some(&b) = v.data.get(i) else { continue };
-            let (lo, hi) = v.range[ch];
-            // labels keep the id in the byte; intensities were quantised against range
-            let val = if img.is_label {
-                b as f32
-            } else {
-                lo + b as f32 / 255.0 * (hi - lo)
-            };
-            out += &format!("{}{}", if ch > 0 { " / " } else { "= " }, fmt(val as f64));
-        }
+            let (sx, sy) = (v.roi.size[0], v.roi.size[1]);
+            let mut s = String::new();
+            for ch in 0..v.nc {
+                let i = (c[2] * v.nc + ch) * sx * sy + c[1] * sx + c[0];
+                let Some(&b) = v.data.get(i) else { continue };
+                let (lo, hi) = v.range[ch];
+                // labels keep the id in the byte; intensities were quantised against range
+                let val = if img.is_label {
+                    b as f32
+                } else {
+                    lo + b as f32 / 255.0 * (hi - lo)
+                };
+                s += &format!("{}{}", if ch > 0 { " / " } else { "= " }, fmt(val as f64));
+            }
+            Some(s)
+        };
+        // outside every loaded box the honest answer is the position alone
+        out += &[self.detail.as_ref(), self.base.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|v| read(v))
+            .unwrap_or_default();
         Some(out)
     }
 
@@ -1927,12 +1938,19 @@ impl Doc {
     /// filled, as closed outlines in normalised (z, y, x) — polygons, so nothing
     /// downstream has to learn a new shape.
     ///
-    /// It floods the volume already in memory (`Doc::base`, first visible channel), at
-    /// whatever pyramid level that was loaded from, so a click costs no network and an
-    /// outline traced zoomed out is coarser than the same one traced zoomed in. `tol`
-    /// is in quantised intensity units, the same byte the probe reads back, which is
-    /// also why a label image needs no special case: its byte *is* the id, so tolerance
-    /// 0 fills exactly one cell.
+    /// It floods a volume already in memory, so a click costs no network — and it
+    /// prefers `detail` wherever that reaches, exactly as the shader's `fetch()` does
+    /// and for the same reason. `detail` is the finest level that fits the region in
+    /// view, so zooming in genuinely sharpens what the wand traces; `base` is the
+    /// coarse overview, in 2D only the z slab in view, and tracing *that* while zoomed
+    /// in would hand back an outline blockier than the pixels on screen. The fallback
+    /// is the same one too: a seed the detail box does not cover still fills against
+    /// the overview.
+    ///
+    /// `tol` is in quantised intensity units, the same byte the probe reads back —
+    /// both volumes are quantised against the locked `Doc::norm`, so the number means
+    /// the same thing whichever one answers. It is also why a label image needs no
+    /// special case: its byte *is* the id, so tolerance 0 fills exactly one cell.
     fn wand(
         &self,
         seed: [f32; 3],
@@ -1942,7 +1960,32 @@ impl Doc {
         off: [f32; 2],
         scale: [f32; 2],
     ) -> Vec<Vec<[f32; 3]>> {
-        let (Some(v), Some(img)) = (self.base.as_ref(), self.img.as_ref()) else {
+        // an empty result means the seed was not in that volume: a seed that *is* in
+        // one always fills at least its own pixel, which traces to a four-corner square
+        [self.detail.as_ref(), self.base.as_ref()]
+            .into_iter()
+            .flatten()
+            .find_map(|v| {
+                let out = self.wand_in(v, seed, axis, tol, global, off, scale);
+                (!out.is_empty()).then_some(out)
+            })
+            .unwrap_or_default()
+    }
+
+    /// One volume's worth of `wand`. Everything here is in that volume's own level and
+    /// z stride, which is why it is a parameter rather than a field read.
+    #[allow(clippy::too_many_arguments)]
+    fn wand_in(
+        &self,
+        v: &Volume,
+        seed: [f32; 3],
+        axis: usize,
+        tol: u8,
+        global: bool,
+        off: [f32; 2],
+        scale: [f32; 2],
+    ) -> Vec<Vec<[f32; 3]>> {
+        let Some(img) = self.img.as_ref() else {
             return vec![];
         };
         // whichever channel is on is the one being looked at, and alt-click already

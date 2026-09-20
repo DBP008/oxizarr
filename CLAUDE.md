@@ -367,11 +367,22 @@ shape. `Kind::Wand.name()` is `"polygon"` and it sits *after* `Kind::Polygon` in
 arms that answer for `Wand` in `body`, `size_of` and `ann_draw` are unreachable and
 exist only to keep the matches exhaustive.
 
-`Doc::wand` floods **the volume already in memory** — `Doc::base`, first channel with
-`on` set, at whatever pyramid level was loaded — so a click costs no network, and an
-outline traced zoomed out is coarser than the same one traced zoomed in. Alt-click on a
-channel's eye already solos it, so that is how the wand is aimed; no new state. A label
-image needs no special case: its byte *is* the id, so tolerance 0 fills exactly one cell.
+`Doc::wand` floods **a volume already in memory**, so a click costs no network. It
+prefers `detail` wherever that reaches and falls back to `base`, which is what the
+shader's `fetch()` does and for the same reason: `detail` is the finest level that fits
+the region in view, so zooming in has to sharpen what the wand traces, while `base` is
+the coarse overview — in 2D only the z slab in view. Read `base` alone and the wand
+traces the overview however far you zoom, handing back an outline blockier than the
+pixels on screen. `Doc::wand_in` is one volume's worth, which is why the volume is a
+parameter and not a field read; an empty result means the seed was not in that box, and
+a seed that *is* in one always fills at least its own pixel. `Doc::probe` reads the two
+in the same order, for the same reason.
+
+The channel is the first with `on` set — alt-click on a channel's eye already solos
+one, so that is how the wand is aimed, and there is no new state. A label image needs
+no special case: its byte *is* the id, so tolerance 0 fills exactly one cell. Tolerance
+is in quantised units and both volumes are quantised against the locked `Doc::norm`, so
+the number means the same thing whichever one answers.
 
 The press sets the seed (`Doc::anchor`, reused), and dragging away from it opens the
 tolerance — ~200 px to the whole 0..255 range. Every frame of that drag calls
@@ -509,9 +520,11 @@ reload is `stream`'s existing `base_due` debounce, so a scrub does not chase its
 **The canvas carries its own state.** `Doc::busy()` paints a 3 px bar along the tile's
 top edge — a load is seconds long and used to show a black tile unless the Dev panel
 happened to be open. On hover, `Doc::probe` reads the physical position and the channel
-values under the cursor out of `Doc::base`, de-quantised back through `Volume::range`
-(a label keeps the id in the byte). It returns position only when the cursor is outside
-the loaded box, which is the honest answer.
+values under the cursor out of `Doc::detail`, falling back to `Doc::base` — the same
+order the shader and the wand use, or a zoomed-in cursor reports the overview's blockier
+value — de-quantised back through `Volume::range` (a label keeps the id in the byte). It
+returns position only when the cursor is outside *every* loaded box, which is the honest
+answer.
 
 **Histograms** are 64 bins per channel on `Volume`, taken from the *packed* bytes at the
 end of the image's first load only (`Acc::F32`, `bin = b >> 2`) and kept on `Doc::bins`
