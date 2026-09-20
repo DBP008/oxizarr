@@ -1745,9 +1745,9 @@ impl Doc {
     /// What the live tool does next, shown under the palette — the half of "the tool
     /// stays live" that keeps it from being a trap. It is *not* painted on the canvas:
     /// bottom-left is where the scale bar sits, and the two overlapped.
-    fn hint(&self) -> Option<&'static str> {
-        self.tool?;
-        TOOLS.iter().find(|t| t.0 == self.tool).map(|t| t.2)
+    /// `TOOLS[0]` carries the select hint under `None`, so this answers for no tool too.
+    fn hint(&self) -> &'static str {
+        TOOLS.iter().find(|t| t.0 == self.tool).map_or("", |t| t.2)
     }
 
     /// An undo point, taken *before* whatever is about to change the annotations. Snapshots,
@@ -2753,13 +2753,11 @@ impl App {
             });
         });
         if flat {
-            ui.label(RichText::new(d.hint().unwrap_or(TOOLS[0].2)).small().color(
-                if d.tool.is_some() {
-                    AMBER
-                } else {
-                    Color32::from_gray(140)
-                },
-            ));
+            ui.label(RichText::new(d.hint()).small().color(if d.tool.is_some() {
+                AMBER
+            } else {
+                Color32::from_gray(140)
+            }));
         } else {
             // they are still drawn in Ortho, just not editable there
             ui.label(

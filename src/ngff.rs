@@ -779,7 +779,11 @@ async fn cached_get(
         None => store.get(key).await?,
         Some((off, len)) => store.get_range(key, off, len).await?,
     });
-    cache.lock().unwrap().chunks.insert(ckey, b.clone(), b.len());
+    cache
+        .lock()
+        .unwrap()
+        .chunks
+        .insert(ckey, b.clone(), b.len());
     Some(b)
 }
 
@@ -828,7 +832,14 @@ async fn fetch_chunk(
     let mut miss: Vec<(usize, u64, u64)> = parts
         .iter()
         .copied()
-        .filter(|(s, ..)| cache.lock().unwrap().chunks.get(&format!("{whole}#{s}")).is_none())
+        .filter(|(s, ..)| {
+            cache
+                .lock()
+                .unwrap()
+                .chunks
+                .get(&format!("{whole}#{s}"))
+                .is_none()
+        })
         .collect();
     miss.sort_by_key(|p| p.1);
     // (first byte, last byte, the inner chunks it covers)
@@ -1647,7 +1658,10 @@ mod tests {
             c.chunks.insert(format!("k{i}"), mb.clone(), mb.len());
         }
         assert!(c.chunks.bytes <= CHUNK_BUDGET && c.chunks.bytes == c.chunks.map.len() * mb.len());
-        assert!(c.chunks.get("k0").is_some(), "the touched entry was evicted");
+        assert!(
+            c.chunks.get("k0").is_some(),
+            "the touched entry was evicted"
+        );
         assert!(c.chunks.get("k1").is_none(), "the oldest entry survived");
         assert!(c.chunks.get(&format!("k{}", n + 1)).is_some());
     }
