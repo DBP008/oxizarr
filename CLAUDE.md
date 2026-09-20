@@ -88,7 +88,7 @@ eframe defaults to WebGL2 baseline limits, which cap 3D textures at **256** voxe
    shard rounds every view up to 2048 voxels an axis on the IDR v0.5 stores,
    which is the whole plane, and costs several pyramid levels of detail.
 
-The **Dev** panel (top bar, next to Setup; off by default) is the window onto all of
+The **Dev** panel (top bar, last of the four; off by default) is the window onto all of
 this: `Doc::busy` gives it the progress bar for whichever load is in flight, and
 `Doc::dev_lines` the last load's timing, the ROI on the GPU against the one
 `desired()` wants, the level's shape with its chunk and shard, `visible_box`, and the cache's fill against
@@ -336,26 +336,38 @@ purged in `update` when an image closes).
 
 Points and shapes drawn on the slice views, with napari's tool vocabulary. Nothing is
 written to the store — `Store` is read-only, and there is no settled OME-NGFF geometry
-layout to conform to — so marks round-trip through the clipboard as JSON.
+layout to conform to — so annotations round-trip through the clipboard as JSON.
 
 One `Ann` covers every tool, and the rest of the state is four fields on `Doc`: `anns`,
-`tool` (`None` is select), `sel`, and `draw`, the mark being built a vertex at a time.
+`tool` (`None` is select), `sel`, and `draw`, the annotation being built a vertex at a time.
 Vertices are normalised and in **view order (z, y, x)**, the same order as `Doc::cross`.
 Both halves live in `Doc::slice`, which already has the plane mapping: `ann_input`
-before the pan/crosshair block, `ann_draw` after the paint callback. Marking is 2D only
+before the pan/crosshair block, `ann_draw` after the paint callback. Annotating is 2D only
 — Ortho would draw on three planes at once through one crosshair, and the volume view
 has no plane at all.
+
+**Close** (right-click, or `Enter` on a selected one) turns a path or a pencil stroke
+into a polygon, and **Open** turns it back: drawing, hit testing, the size column and
+the export all key off `Ann::kind` alone, so the flip is the whole change.
+`Shift`+`Del`/`Backspace` drops one vertex of a path, stroke or polygon — the one
+`Doc::hover` is on, which `keys` reads a frame old and so indexes through `get`.
+
+`Doc::smooth`, the pencil's tolerance, is in the **image's own units**, not screen
+pixels: a stroke drawn zoomed in should not come back smoother than the same stroke
+drawn zoomed out. `ann_input` converts it through the viewport's zoom at
+`drag_stopped`, and `on_image` seeds it at two voxels, since a nanometre store and a
+micrometre one share no sensible default.
 
 Three traps, none of them local to the function that trips over them:
 
 * **`plane_dist` and `2 - axis`.** `dims` is (x, y, z) and view order is its reverse,
   so the distance is `|v[0][axis] - cross| * dims[2 - axis]`, in level-0 planes. Get it
-  wrong and either every mark shows in every plane or none of them ever appear.
-* **`Drag::on_mark`.** `slice` takes the drag back for panning unless the marks layer
-  claims it, so every drag variant the marks own has to be in that one predicate. Miss
+  wrong and either every annotation shows in every plane or none of them ever appear.
+* **`Drag::on_ann`.** `slice` takes the drag back for panning unless the annotations layer
+  claims it, so every drag variant the annotations own has to be in that one predicate. Miss
   one and the tool half-works: the stroke starts and the view pans.
 * **`App::mode_target()`.** An overlay doc's `slice()` never runs — `App::tiles` filters
-  `overlay_on.is_none()` — so a mark owned by a label layer could never be drawn or
+  `overlay_on.is_none()` — so a annotation owned by a label layer could never be drawn or
   picked. The keys, the pane and the paste branch all resolve through the host. Route
   one of them off `self.active` again and the tools go quiet the moment someone clicks
   the labels row.
@@ -378,7 +390,7 @@ viewer.add_shapes([d[list("tzyx")].values for _, d in g],
 viewer.add_points(df[df.shape_type == "point"][list("tzyx")].values)
 ```
 
-Rows sharing an `id` are one mark, in vertex order — that is all `import` needs. `color`
+Rows sharing an `id` are one annotation, in vertex order — that is all `import` needs. `color`
 is `Color32::to_hex`, `#rrggbbaa`, and its alpha *is* the fill: one picker covers both
 and an unfilled shape is just alpha 0. `size` is `size_of`, and an area takes the micron
 conversion **twice**, so a nanometre store's µm² are not out by a factor of a thousand.
@@ -387,7 +399,7 @@ there rather than a made-up number.
 
 napari puts pixel *centres* on integers, so a normalised coordinate loses a half on the
 way out and gains it back on the way in. The **plane axis is snapped** to its slice and
-the in-plane ones stay fractional: round the plane axis the naive way and a mark can
+the in-plane ones stay fractional: round the plane axis the naive way and a annotation can
 come back half a voxel out, which is exactly the `on_plane` tolerance — it pastes
 successfully and never draws.
 
@@ -400,7 +412,7 @@ the canvas; the pane paints *before* the canvas, so whoever writes it also calls
 `request_repaint`, or the highlight only appears while the mouse is still moving.
 
 Deliberately not done: rotation handles (a rotated rectangle is a 4-vertex polygon),
-redo, drag-to-reorder rows, 3D shapes, layers, holes in polygons, per-mark visibility,
+redo, drag-to-reorder rows, 3D shapes, layers, holes in polygons, per-annotation visibility,
 a floating pane, writing to the store.
 
 ## Input and the front of it
@@ -420,11 +432,12 @@ second press parks the focus in the text field and the whole keyboard goes quiet
 | `1` `2` `3` | 2D / Ortho / 3D |
 | `F`, double-click | fit (`Doc::fit`: views and camera back to default) |
 | `Tab` | sidebar |
-| `A` | next mark tool (2D only); `Enter` closes a shape, `Esc` cancels, `Del` deletes |
-| `Backspace` | drop the last polygon vertex, or delete the selected mark |
-| `Ctrl`+`Z` | undo the last change to the marks |
+| `A` | next annotation tool (2D only); `Enter` closes a shape or the selected stroke, `Esc` cancels, `Del` deletes |
+| `Backspace` | drop the last polygon vertex, or delete the selected annotation |
+| `Shift`+`Del` / `Backspace` | drop the vertex under the cursor |
+| `Ctrl`+`Z` | undo the last change to the annotations |
 | `Shift` / `Alt` + drag | square a shape off / grow it from its centre |
-| right-click | menu for the mark under the cursor |
+| right-click | menu for the annotation under the cursor |
 
 z and t both go through `Doc::nudge_z` / `nudge_t`, which move level-0 indices; the
 reload is `stream`'s existing `base_due` debounce, so a scrub does not chase itself.
@@ -453,7 +466,7 @@ have used" — which is what keeps a disabled button's text dim. **Cost: +479 KB
 (6.55 → 7.03 MB, +7.3%), an unsubsetted `Phosphor-Fill.ttf`. Subset it with `pyftsubset`
 and inline the nine lines of `add_to_fonts` if that ever matters.
 
-The bindings are also listed in **Help** (top bar, beside Dev), a window like the Dev
+The bindings are also listed in **Help** (top bar, before Dev), a window like the Dev
 one. `App::help_panel` holds its own copy of the table — if it and `App::keys` ever
 disagree, `keys` is the one that is right.
 
@@ -583,7 +596,7 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | `app::smoothing_keeps_the_stroke_it_was_given` | RDP keeps the ends and never strays past its tolerance, Chaikin rounds the corner without moving the ends, and zero is a no-op |
 | `app::sorting_the_table_does_not_renumber_the_marks` | the table sorts an index vec, so `export`'s ids survive a sort by size |
 | `app::annotations_land_where_they_were_drawn` | plane visibility and the fade distance with the `2 - axis` trap in them, the hit test picking a vertex over an edge and a fill over neither, and ear clipping covering a concave polygon exactly once |
-| `app::annotations_round_trip_through_json` | an exported table reads back as the same marks, in the same planes and colours, and its micron columns follow the voxel size — nulls when the store declares no unit |
+| `app::annotations_round_trip_through_json` | an exported table reads back as the same annotations, in the same planes and colours, and its micron columns follow the voxel size — nulls when the store declares no unit |
 | `ngff::place_lands_every_voxel_where_the_full_array_has_it` | `Acc::place`'s row copies, over a full tczyx grid with a pinned axis and chunks clipping at every edge — at `zstep` 1, 2 and 3, so a step has to keep its phase across a chunk boundary |
 
 `roi_matches_the_full_read` is the important one — it is what makes streaming safe, and

@@ -63,16 +63,16 @@ enum Drag {
     None,
     Pan,
     Cross,
-    /// A mark being drawn, moved (`None`) or edited at one vertex (`Some(k)`).
+    /// A annotation being drawn, moved (`None`) or edited at one vertex (`Some(k)`).
     Ann(usize, Option<usize>),
     /// A pencil stroke, collecting points for as long as the button is down.
     Pencil(usize),
 }
 
 impl Drag {
-    /// Is the marks layer holding this drag? Miss a variant here and `slice` takes the
+    /// Is the annotations layer holding this drag? Miss a variant here and `slice` takes the
     /// drag back for panning halfway through a stroke.
-    fn on_mark(self) -> bool {
+    fn on_ann(self) -> bool {
         matches!(self, Drag::Ann(..) | Drag::Pencil(..))
     }
 }
@@ -151,23 +151,26 @@ struct Doc {
     opacity: f32,
     panels: Vec<Panel>,
 
-    /// Marks drawn on this image, the tool drawing them (`None` is select), the
+    /// Annotations drawn on this image, the tool drawing them (`None` is select), the
     /// selected one, and the one being built a vertex at a time.
     anns: Vec<Ann>,
     tool: Option<Kind>,
     sel: Option<usize>,
     draw: Option<usize>,
-    /// The mark under the cursor, and which of its vertices if any — rewritten every
+    /// The annotation under the cursor, and which of its vertices if any — rewritten every
     /// frame, by the canvas from `pick` and by the table from a row hover. Both halves
     /// read it, so lighting up one lights the other.
     hover: Option<(usize, Option<usize>)>,
-    /// The mark a context menu was opened on: the menu outlives the hover.
+    /// The annotation a context menu was opened on: the menu outlives the hover.
     menu: Option<usize>,
     /// Where a two-corner drag began, so Alt can grow the shape about it.
     anchor: [f32; 3],
-    /// How far a pencil stroke may stray from the hand that drew it, in screen pixels.
+    /// How far a pencil stroke may stray from the hand that drew it, in the image's
+    /// own units — so a stroke smooths the same way however far it is zoomed in.
+    /// Set from the voxel size when the image opens, since a nanometre store and a
+    /// micrometre one have nothing in common on this scale.
     smooth: f32,
-    /// Whole-list snapshots, pushed at gesture boundaries (see `Doc::mark`).
+    /// Whole-list snapshots, pushed at gesture boundaries (see `Doc::annotation`).
     undo: egui::util::undoer::Undoer<Vec<Ann>>,
 }
 
@@ -237,7 +240,7 @@ impl Doc {
             hover: None,
             menu: None,
             anchor: [0.0; 3],
-            smooth: 2.0,
+            smooth: 0.0,
             undo: Default::default(),
         }
     }
@@ -459,6 +462,9 @@ impl Doc {
         if img.name.chars().any(char::is_alphanumeric) && !img.is_label {
             self.title = img.name.clone();
         }
+        // the pencil's tolerance is in this image's units, so it only has a sensible
+        // default once the voxel size is known: two voxels across
+        self.smooth = 2.0 * v[2];
         // the coarsest level is the whole-image context texture
         self.base_level = img.levels.len() - 1;
         let nc = img.channels.len().max(1);
@@ -865,10 +871,10 @@ impl Doc {
         let v = self.views[axis];
         let off0 = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
 
-        // annotations claim the drag first: with a tool live, or a mark under the
+        // annotations claim the drag first: with a tool live, or a annotation under the
         // cursor, a drag is drawing, not panning
         let took = self.ann_input(&resp, rect, axis, off0, scale);
-        if resp.drag_started() && !self.drag.on_mark() {
+        if resp.drag_started() && !self.drag.on_ann() {
             let near = resp.interact_pointer_pos().is_some_and(|p| {
                 let q = plane(p, off0);
                 self.mode == Mode::Ortho
@@ -893,7 +899,7 @@ impl Doc {
         let v = self.views[axis];
         let off = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
 
-        let annotating = took || self.tool.is_some() || self.drag.on_mark();
+        let annotating = took || self.tool.is_some() || self.drag.on_ann();
         if resp.double_clicked() && !annotating {
             self.fit();
         }
@@ -1100,17 +1106,6 @@ impl Doc {
                 format!("{what} {:.0}%", p * 100.0),
                 egui::FontId::monospace(11.5),
                 Color32::from_gray(190),
-            );
-        }
-        // a live tool is modal, so say so where the drawing happens — once per tile,
-        // not once per Ortho panel
-        if let Some(h) = self.hint() {
-            ui.painter().text(
-                rect.left_bottom() + Vec2::new(10.0, -8.0),
-                egui::Align2::LEFT_BOTTOM,
-                h,
-                egui::FontId::proportional(12.0),
-                AMBER,
             );
         }
         if named {
@@ -1428,7 +1423,7 @@ fn in_plane(axis: usize) -> (usize, usize) {
 //
 // One struct covers every tool. napari splits Points and Shapes into two layers
 // because each layer is one ndarray of fixed width; there is no array here, so
-// there is no reason to split. Nothing is written to the store — marks round-trip
+// there is no reason to split. Nothing is written to the store — annotations round-trip
 // through the clipboard as JSON, since there is no settled OME-NGFF geometry
 // layout to conform to.
 // =========================================================================
@@ -1449,12 +1444,12 @@ enum Kind {
 
 /// The tool palette, in the order `A` cycles through it. `None` is select. The third
 /// field is what the tool does next: the palette shows it on hover and `Doc::hint`
-/// shows it on the canvas, so the two can never drift apart.
+/// shows it under the palette, so the two can never drift apart.
 const TOOLS: [(Option<Kind>, &str, &str); 8] = [
     (
         None,
         ico::CURSOR,
-        "select — drag a mark to move it, a handle to reshape it",
+        "select — drag a annotation to move it, a handle to reshape it",
     ),
     (Some(Kind::Point), ico::MAP_PIN, "point — click to place"),
     (
@@ -1486,11 +1481,11 @@ const TOOLS: [(Option<Kind>, &str, &str); 8] = [
     (
         Some(Kind::Pencil),
         ico::PENCIL,
-        "pencil — drag to draw freehand",
+        "pencil — drag to draw freehand · Enter closes it",
     ),
 ];
 
-/// Marks cycle through these so two drawn in a row never look alike.
+/// Annotations cycle through these so two drawn in a row never look alike.
 const ANN_COLS: [Color32; 5] = [AMBER, GREEN, VIOLET, RED, ACCENT];
 
 impl Kind {
@@ -1513,7 +1508,7 @@ impl Kind {
     }
 }
 
-/// A mark on one image, lying in one slice plane. Vertices are normalised, view
+/// A annotation on one image, lying in one slice plane. Vertices are normalised, view
 /// order (z, y, x) — the same order as `Doc::cross`, so the plane axes index it
 /// directly. `axis` is the plane it was drawn on; `v[i][axis]` is that plane.
 #[derive(Clone, PartialEq)]
@@ -1664,9 +1659,9 @@ fn bbox(p: &[egui::Pos2]) -> egui::Rect {
     egui::Rect::from_two_pos(p[0], p[p.len() - 1])
 }
 
-/// Length or area of a mark in physical units. This is what makes a shape worth more
+/// Length or area of a annotation in physical units. This is what makes a shape worth more
 /// than a screenshot. `e` is the level-0 extent, in (x, y, z) order.
-/// How big a mark is: the length of a line or path, the area of a region, and
+/// How big a annotation is: the length of a line or path, the area of a region, and
 /// `None` for a point, which is neither. In `unit`s, and `true` means it is a length.
 fn size_of(a: &Ann, e: [f32; 3]) -> Option<(f64, bool)> {
     let (ha, va) = in_plane(a.axis);
@@ -1720,8 +1715,8 @@ fn measure(a: &Ann, e: [f32; 3], unit: &str) -> String {
 }
 
 /// The two-way mapping between a vertex and the screen for one slice viewport, from
-/// the plane mapping `slice` computed. Both halves of the marks layer need it, and a
-/// vertex that maps one way in `ann_input` and another in `ann_draw` is a mark that
+/// the plane mapping `slice` computed. Both halves of the annotations layer need it, and a
+/// vertex that maps one way in `ann_input` and another in `ann_draw` is a annotation that
 /// does not sit where it was drawn.
 fn plane_map(
     rect: egui::Rect,
@@ -1753,17 +1748,17 @@ fn plane_map(
 }
 
 impl Doc {
-    /// What the live tool does next. The half of "the tool stays live" that keeps it
-    /// from being a trap: the canvas and the pane both say so. `None` is select, which
-    /// is not modal and so says nothing on the canvas.
+    /// What the live tool does next, shown under the palette — the half of "the tool
+    /// stays live" that keeps it from being a trap. It is *not* painted on the canvas:
+    /// bottom-left is where the scale bar sits, and the two overlapped.
     fn hint(&self) -> Option<&'static str> {
         self.tool?;
         TOOLS.iter().find(|t| t.0 == self.tool).map(|t| t.2)
     }
 
-    /// An undo point, taken *before* whatever is about to change the marks. Snapshots,
-    /// not diffs — a document is tens of marks, so the clone is not worth avoiding.
-    fn mark(&mut self) {
+    /// An undo point, taken *before* whatever is about to change the annotations. Snapshots,
+    /// not diffs — a document is tens of annotations, so the clone is not worth avoiding.
+    fn undo_point(&mut self) {
         self.undo.add_undo(&self.anns);
     }
 
@@ -1776,7 +1771,7 @@ impl Doc {
         }
     }
 
-    /// Ends the mark being drawn a vertex at a time, dropping it if it never got
+    /// Ends the annotation being drawn a vertex at a time, dropping it if it never got
     /// enough vertices to be one.
     fn finish(&mut self) {
         let Some(i) = self.draw.take() else { return };
@@ -1793,9 +1788,23 @@ impl Doc {
         }
     }
 
+    /// Closes a freehand stroke into a polygon, or opens a polygon back into a path.
+    /// Drawing, hit testing, the size column and the export all key off `kind` alone,
+    /// so flipping it is the whole change.
+    fn close_ann(&mut self, i: usize) {
+        let Some(a) = self.anns.get(i) else { return };
+        let kind = match a.kind {
+            Kind::Path | Kind::Pencil if a.v.len() >= 3 => Kind::Polygon,
+            Kind::Polygon => Kind::Path,
+            _ => return,
+        };
+        self.undo_point();
+        self.anns[i].kind = kind;
+    }
+
     /// Annotation input for one slice viewport. `off`/`scale` are the plane mapping
     /// `slice` computed; everything here is in normalised view coords (z, y, x).
-    /// Returns true if the marks took the click, so the crosshair leaves it alone.
+    /// Returns true if the annotations took the click, so the crosshair leaves it alone.
     fn ann_input(
         &mut self,
         resp: &egui::Response,
@@ -1804,7 +1813,7 @@ impl Doc {
         off: [f32; 2],
         scale: [f32; 2],
     ) -> bool {
-        // Marks are a 2D business. Ortho's panels would let you draw on three planes
+        // Annotations are a 2D business. Ortho's panels would let you draw on three planes
         // at once through one crosshair, and the volume view has no plane at all — so
         // outside 2D they are shown and nothing more.
         if self.mode != Mode::Two {
@@ -1817,7 +1826,7 @@ impl Doc {
         let on = |a: &Ann| on_plane(a, axis, t, cz, dims);
 
         // What the cursor is over, every frame — the table reads this too, so hovering
-        // a mark lights its row. Cleared once a frame in `update`, never here: the
+        // a annotation lights its row. Cleared once a frame in `update`, never here: the
         // other two Ortho panels would wipe what this one found.
         if let Some(h) = resp.hover_pos() {
             // The pane paints before the canvas does, so a value written here lands
@@ -1829,7 +1838,7 @@ impl Doc {
                 resp.ctx.request_repaint();
             }
             let icon = match (self.drag, self.tool, self.hover) {
-                (d, _, _) if d.on_mark() => Some(egui::CursorIcon::Grabbing),
+                (d, _, _) if d.on_ann() => Some(egui::CursorIcon::Grabbing),
                 (_, Some(_), _) => Some(egui::CursorIcon::Crosshair),
                 (_, None, Some((_, Some(_)))) => Some(egui::CursorIcon::ResizeNwSe),
                 (_, None, Some((_, None))) => Some(egui::CursorIcon::Grab),
@@ -1856,7 +1865,7 @@ impl Doc {
             match self.tool {
                 // the stroke starts at the pen and collects points until you let go
                 Some(Kind::Pencil) => {
-                    self.mark();
+                    self.undo_point();
                     let n = self.anns.len();
                     self.anns
                         .push(Ann::new(Kind::Pencil, vec![un(p)], axis, t, n));
@@ -1866,7 +1875,7 @@ impl Doc {
                 // a two-corner shape is born the size of nothing and grows with the drag
                 Some(k) if !k.freehand() && k != Kind::Point => {
                     let q = un(p);
-                    self.mark();
+                    self.undo_point();
                     let n = self.anns.len();
                     self.anns.push(Ann::new(k, vec![q, q], axis, t, n));
                     self.sel = Some(n);
@@ -1875,7 +1884,7 @@ impl Doc {
                 }
                 None => {
                     if let Some((i, v)) = pick(&self.anns, p, &sp, &on) {
-                        self.mark();
+                        self.undo_point();
                         self.sel = Some(i);
                         self.drag = Drag::Ann(i, v);
                     }
@@ -1932,15 +1941,21 @@ impl Doc {
         }
         if resp.drag_stopped() {
             if let Drag::Pencil(i) = self.drag {
-                let smooth = self.smooth;
+                // the tolerance is in the image's own units and the stroke is in
+                // screen pixels, so it converts through this viewport's zoom
+                let smooth = self.smooth
+                    * self
+                        .img
+                        .as_ref()
+                        .map(|im| rw / scale[0] / im.extent(0)[2 - ha].max(1e-6))
+                        .unwrap_or(1.0);
                 match self.anns.get_mut(i) {
                     // a click with the pencil is not a stroke
                     Some(a) if a.v.len() < 2 => {
                         self.anns.remove(i);
                         self.sel = None;
                     }
-                    // thin the samples out, then round off what is left — in screen
-                    // pixels, because that is what the stroke was drawn in. At zero
+                    // thin the samples out, then round off what is left. At zero
                     // tolerance the samples are already the answer.
                     Some(a) if smooth > 0.0 => {
                         let px: Vec<egui::Pos2> = a.v.iter().map(&sp).collect();
@@ -1967,7 +1982,7 @@ impl Doc {
         }
 
         let Some(k) = self.tool else {
-            // select: a plain click picks a mark, and picks nothing off an empty spot.
+            // select: a plain click picks a annotation, and picks nothing off an empty spot.
             // Without this only a drag could select, which is not where a hand goes.
             if resp.clicked() {
                 self.sel = pick(&self.anns, p, &sp, &on).map(|(i, _)| i);
@@ -1983,7 +1998,7 @@ impl Doc {
                 Some(i) => self.anns[i].v.push(q),
                 None => {
                     if k == Kind::Point || k.freehand() {
-                        self.mark();
+                        self.undo_point();
                         let n = self.anns.len();
                         self.anns.push(Ann::new(k, vec![q], axis, t, n));
                         self.sel = Some(n);
@@ -1995,7 +2010,7 @@ impl Doc {
         false
     }
 
-    /// Right-click on the canvas: what to do with the mark that was under the cursor,
+    /// Right-click on the canvas: what to do with the annotation that was under the cursor,
     /// or with all of them when there was none.
     fn ann_menu(&mut self, resp: &egui::Response) {
         let who = self.menu.filter(|&i| i < self.anns.len());
@@ -2003,10 +2018,10 @@ impl Doc {
             ui.set_max_width(190.0);
             let Some(i) = who else {
                 if ui
-                    .button(iconed(ico::TRASH, RED, "Clear all marks"))
+                    .button(iconed(ico::TRASH, RED, "Clear all annotations"))
                     .clicked()
                 {
-                    self.mark();
+                    self.undo_point();
                     self.anns.clear();
                     (self.sel, self.draw) = (None, None);
                     ui.close();
@@ -2021,8 +2036,20 @@ impl Doc {
                 (self.cross, self.t) = (self.anns[i].v[0], self.anns[i].t);
                 ui.close();
             }
+            // a stroke closes by becoming a polygon, and opens back into a path
+            let shut = match self.anns[i].kind {
+                Kind::Path | Kind::Pencil if self.anns[i].v.len() >= 3 => Some("Close"),
+                Kind::Polygon => Some("Open"),
+                _ => None,
+            };
+            if let Some(txt) = shut {
+                if ui.button(iconed(ico::POLYGON, ACCENT, txt)).clicked() {
+                    self.close_ann(i);
+                    ui.close();
+                }
+            }
             if ui.button(iconed(ico::COPY, ACCENT, "Duplicate")).clicked() {
-                self.mark();
+                self.undo_point();
                 let mut c = self.anns[i].clone();
                 // offset it a little, or it hides exactly under the original
                 for v in &mut c.v {
@@ -2035,7 +2062,7 @@ impl Doc {
                 ui.close();
             }
             if ui.button(iconed(ico::TRASH, RED, "Delete")).clicked() {
-                self.mark();
+                self.undo_point();
                 self.anns.remove(i);
                 (self.sel, self.draw, self.menu) = (None, None, None);
                 ui.close();
@@ -2043,8 +2070,8 @@ impl Doc {
         });
     }
 
-    /// Paints the marks of one slice viewport, fill first and outline over it, plus
-    /// square handles on the selected one. Marks on nearby planes are drawn faded.
+    /// Paints the annotations of one slice viewport, fill first and outline over it, plus
+    /// square handles on the selected one. Annotations on nearby planes are drawn faded.
     fn ann_draw(
         &self,
         ui: &egui::Ui,
@@ -2151,9 +2178,9 @@ impl Doc {
     }
 }
 
-/// Marks as a dataframe: one row per vertex, with both the level-0 pixel index and
+/// Annotations as a dataframe: one row per vertex, with both the level-0 pixel index and
 /// the physical position of every dimension. `pd.DataFrame(json.loads(text))`, and
-/// `groupby("id")` gets a mark back:
+/// `groupby("id")` gets a annotation back:
 ///
 /// ```python
 /// df = pd.DataFrame(json.loads(text))
@@ -2175,7 +2202,7 @@ fn export(anns: &[Ann], dims: [usize; 3], vox: [f32; 3], unit: &str) -> String {
     ];
     let mut rows = vec![];
     for (id, a) in anns.iter().enumerate() {
-        // one size per mark, repeated on its rows: a length in µm, an area in µm²,
+        // one size per annotation, repeated on its rows: a length in µm, an area in µm²,
         // and an area is two factors of the conversion, not one
         let (size, size_unit) = match size_of(a, e) {
             None => (serde_json::Value::Null, serde_json::Value::Null),
@@ -2191,7 +2218,7 @@ fn export(anns: &[Ann], dims: [usize; 3], vox: [f32; 3], unit: &str) -> String {
         };
         for (n, q) in a.v.iter().enumerate() {
             // napari puts pixel *centres* on integers, so a normalised coordinate
-            // loses the half. The plane axis is snapped to its slice — a mark has to
+            // loses the half. The plane axis is snapped to its slice — a annotation has to
             // land on one to be drawn, and coming back half a voxel out would take it
             // off its own plane.
             let px = |view: usize, len: usize| {
@@ -2230,13 +2257,13 @@ fn um_per(unit: &str) -> Option<f64> {
         .map(|(_, f)| f / 1e-6)
 }
 
-/// The inverse of `export`: consecutive rows sharing an `id` are one mark. Returns how
+/// The inverse of `export`: consecutive rows sharing an `id` are one annotation. Returns how
 /// many were read, so a paste that is not an annotation table can fall through to the
 /// URL branch. The micron columns are output only — the pixel index is the coordinate.
 fn import(anns: &mut Vec<Ann>, j: &serde_json::Value, dims: [usize; 3]) -> usize {
     let n0 = anns.len();
     let Some(rows) = j.as_array() else { return 0 };
-    // the id of the last row and the mark it landed in, so the next row can join it
+    // the id of the last row and the annotation it landed in, so the next row can join it
     let mut prev: Option<(u64, usize)> = None;
     for r in rows {
         let Some(o) = r.as_object() else { continue };
@@ -2252,7 +2279,7 @@ fn import(anns: &mut Vec<Ann>, j: &serde_json::Value, dims: [usize; 3]) -> usize
             (y as f32 + 0.5) / dims[1] as f32,
             (x as f32 + 0.5) / dims[0] as f32,
         ];
-        // rows sharing an id are the vertices of one mark; a row with no id is its own
+        // rows sharing an id are the vertices of one annotation; a row with no id is its own
         let id = g("id").and_then(|v| v.as_u64());
         if let (Some(id), Some((p, at))) = (id, prev) {
             if id == p {
@@ -2282,9 +2309,9 @@ fn import(anns: &mut Vec<Ann>, j: &serde_json::Value, dims: [usize; 3]) -> usize
     anns.len() - n0
 }
 
-/// The mark under a screen point: the nearest vertex within 10 px wins, then the
+/// The annotation under a screen point: the nearest vertex within 10 px wins, then the
 /// topmost body containing it. `sp` maps a vertex to the screen, `on` says which
-/// marks this viewport is showing.
+/// annotations this viewport is showing.
 fn pick(
     anns: &[Ann],
     q: egui::Pos2,
@@ -2310,15 +2337,15 @@ fn pick(
         .map(|(i, _)| (i, None))
 }
 
-/// Planes either side of the slice on screen where a mark is still drawn, faded. A
-/// mark you cannot see is a mark you forget you made — but it must not become clutter
+/// Planes either side of the slice on screen where a annotation is still drawn, faded. A
+/// annotation you cannot see is a annotation you forget you made — but it must not become clutter
 /// on a 2000-plane stack either.
 // ponytail: fixed depth. Make it a setting only if someone asks for one.
 const FADE: f32 = 4.0;
 
-/// How far this mark is from the slice on screen, **in level-0 planes**, or `None` if
+/// How far this annotation is from the slice on screen, **in level-0 planes**, or `None` if
 /// it belongs to another plane axis or another timepoint. `dims` is (x, y, z) and view
-/// order is its reverse — get the `2 - axis` wrong and marks either all show or none do.
+/// order is its reverse — get the `2 - axis` wrong and annotations either all show or none do.
 fn plane_dist(a: &Ann, axis: usize, t: usize, cross: f32, dims: [usize; 3]) -> Option<f32> {
     (a.axis == axis && a.t == t)
         .then(|| (a.v[0][axis] - cross).abs() * dims[2 - axis].max(1) as f32)
@@ -2331,7 +2358,7 @@ fn glyph(k: Kind) -> &'static str {
 
 /// The order the table shows its rows in. This sorts an **index vec**, never `anns`
 /// itself: the export's `id` is a position in that list, so reordering it would
-/// renumber every mark the moment someone sorted by size.
+/// renumber every annotation the moment someone sorted by size.
 fn sort_order(anns: &[Ann], sort: (u8, bool), e: [f32; 3], dims: [usize; 3]) -> Vec<usize> {
     let mut order: Vec<usize> = (0..anns.len()).collect();
     if sort.0 == 0 {
@@ -2356,18 +2383,18 @@ fn sort_order(anns: &[Ann], sort: (u8, bool), e: [f32; 3], dims: [usize; 3]) -> 
     order
 }
 
-/// The plane a mark sits on, as a level-0 index — what the table shows and sorts on.
+/// The plane a annotation sits on, as a level-0 index — what the table shows and sorts on.
 fn plane_of(a: &Ann, dims: [usize; 3]) -> usize {
     (a.v[0][a.axis] * dims[2 - a.axis] as f32) as usize
 }
 
-/// Is this mark *on* the slice on screen — within half a level-0 voxel of it. Picking
+/// Is this annotation *on* the slice on screen — within half a level-0 voxel of it. Picking
 /// and hit testing use this; drawing is looser by `FADE`.
 fn on_plane(a: &Ann, axis: usize, t: usize, cross: f32, dims: [usize; 3]) -> bool {
     plane_dist(a, axis, t, cross, dims).is_some_and(|d| d < 0.5)
 }
 
-/// Is a screen point on the body of a mark? A filled region counts as its inside; a
+/// Is a screen point on the body of a annotation? A filled region counts as its inside; a
 /// line or a path, which have no inside, count as within a few pixels of themselves.
 fn body(kind: Kind, p: &[egui::Pos2], q: egui::Pos2) -> bool {
     match kind {
@@ -2406,7 +2433,7 @@ pub struct App {
     show_side: bool,
     dev: bool,
     help: bool,
-    /// The marks pane: shown, and the table's sort column with its direction.
+    /// The annotations pane: shown, and the table's sort column with its direction.
     ann: bool,
     ann_sort: (u8, bool),
     scalebar: bool,
@@ -2608,7 +2635,7 @@ impl App {
     /// The keyboard vocabulary, in a window like Dev's. Everything here is also in
     /// `App::keys` — if the two disagree, `keys` is the one that is right.
     fn help_panel(&mut self, ctx: &egui::Context) {
-        const KEYS: [(&str, &str); 20] = [
+        const KEYS: [(&str, &str); 21] = [
             ("Shift + wheel", "z, one plane at a time"),
             ("Ctrl / Alt + wheel", "t, one timepoint at a time"),
             ("↑  .  /  ↓  ,", "z one plane forward / back"),
@@ -2624,20 +2651,27 @@ impl App {
                 "Ctrl + V",
                 "open the store URL on the clipboard, or paste annotations",
             ),
-            ("A", "next mark tool"),
-            ("Enter", "close the shape being drawn"),
+            ("A", "next annotation tool"),
+            (
+                "Enter",
+                "close the shape being drawn, or the selected stroke",
+            ),
             ("Esc", "cancel a half-drawn shape, then drop the tool"),
             (
                 "Backspace",
-                "drop the last vertex, or delete the selected mark",
+                "drop the last vertex, or delete the selected annotation",
             ),
-            ("Del", "delete the selected mark"),
-            ("Ctrl + Z", "undo the last change to the marks"),
+            (
+                "Shift + Del / Backspace",
+                "delete the vertex under the cursor",
+            ),
+            ("Del", "delete the selected annotation"),
+            ("Ctrl + Z", "undo the last change to the annotations"),
             (
                 "Shift / Alt + drag",
                 "square off a shape / grow it from its centre",
             ),
-            ("right-click", "menu for the mark under the cursor"),
+            ("right-click", "menu for the annotation under the cursor"),
         ];
         let mut open = self.help;
         egui::Window::new(iconed(ico::KEYBOARD, ACCENT, "  Help"))
@@ -2671,17 +2705,17 @@ impl App {
         self.help = open;
     }
 
-    /// The marks pane: tool palette, a line saying what the tool does, the table, and
+    /// The annotations pane: tool palette, a line saying what the tool does, the table, and
     /// the clipboard. Snapped to the right edge, because a `SidePanel` shrinks the
     /// central rect for free and a `Window` over it would cover the canvas.
     fn ann_panel(&mut self, ctx: &egui::Context) {
         if !self.ann {
             return;
         }
-        egui::SidePanel::right("marks")
+        egui::SidePanel::right("annotations")
             // Fixed, not resizable: the striped table asks for the full width it is
             // given *plus* its scrollbar, so any resizable panel grows by ~10 px the
-            // first time a mark appears — which slides the whole palette sideways
+            // first time a annotation appears — which slides the whole palette sideways
             // under the cursor. The columns do not resize either, so there is
             // nothing here a drag handle would buy.
             .exact_width(440.0)
@@ -2691,8 +2725,8 @@ impl App {
 
     fn ann_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut sort = self.ann_sort;
-        // marks belong to the image on screen: a label overlay's viewport never runs,
-        // so a mark owned by one could never be drawn or picked
+        // annotations belong to the image on screen: a label overlay's viewport never runs,
+        // so a annotation owned by one could never be drawn or picked
         let target = self.mode_target();
         let img = target.and_then(|i| self.docs[i].img.clone());
 
@@ -2735,7 +2769,7 @@ impl App {
         } else {
             // they are still drawn in Ortho, just not editable there
             ui.label(
-                RichText::new("Marks are drawn in 2D — press 1 to go back.")
+                RichText::new("Annotations are drawn in 2D — press 1 to go back.")
                     .small()
                     .color(AMBER),
             );
@@ -2744,18 +2778,26 @@ impl App {
             ui.horizontal(|ui| {
                 ui.label("smoothing");
                 ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(60.0);
-                ui.add(egui::Slider::new(&mut d.smooth, 0.0..=8.0).suffix(" px"))
-                    .on_hover_text(
-                        "How far the finished stroke may stray from the samples: \
-                         thinned out, then rounded off. 0 keeps every sample.",
-                    );
+                // in the image's units, up to twenty voxels: a fixed range would be
+                // all of a nanometre store and none of a micrometre one
+                let vox = e[0] / dims[0].max(1) as f32;
+                ui.add(
+                    egui::Slider::new(&mut d.smooth, 0.0..=20.0 * vox)
+                        .suffix(format!(" {unit}"))
+                        .max_decimals(3),
+                )
+                .on_hover_text(
+                    "How far the finished stroke may stray from the samples, in \
+                         the image's own units: thinned out, then rounded off. \
+                         0 keeps every sample.",
+                );
             });
         }
         ui.separator();
 
         if d.anns.is_empty() {
             ui.label(
-                RichText::new("Nothing marked yet. Pick a tool and draw on a slice view.")
+                RichText::new("Nothing annotated yet. Pick a tool and draw on a slice view.")
                     .small()
                     .color(Color32::from_gray(140)),
             );
@@ -2789,7 +2831,7 @@ impl App {
                 .max_height(320.0)
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
-                    egui::Grid::new("marks")
+                    egui::Grid::new("annotations")
                         .num_columns(7)
                         .striped(true)
                         .min_col_width(0.0)
@@ -2837,7 +2879,7 @@ impl App {
                                 {
                                     kill = Some(i);
                                 }
-                                // hovering a row lights the mark, and the canvas lights
+                                // hovering a row lights the annotation, and the canvas lights
                                 // the row back — one field, read by both. An outline,
                                 // not the selected look, or the two are indistinguishable
                                 if row.hovered() {
@@ -2856,7 +2898,7 @@ impl App {
                         });
                 });
             // the canvas clears this when the pointer is over a tile; the pane has to
-            // do the same for itself, or a stale mark stays lit while you use the table
+            // do the same for itself, or a stale annotation stays lit while you use the table
             let now = hov.map(|i| (i, None));
             if (now.is_some() || ui.ui_contains_pointer()) && now != d.hover {
                 d.hover = now;
@@ -2867,7 +2909,7 @@ impl App {
                 (d.cross, d.t) = (d.anns[i].v[0], d.anns[i].t);
             }
             if let Some(i) = kill {
-                d.mark();
+                d.undo_point();
                 d.anns.remove(i);
                 (d.sel, d.draw, d.menu) = (None, None, None);
             }
@@ -2893,7 +2935,7 @@ impl App {
                 .on_hover_text("Ctrl+Z brings them back")
                 .clicked()
             {
-                d.mark();
+                d.undo_point();
                 d.anns.clear();
                 (d.sel, d.draw, d.menu) = (None, None, None);
             }
@@ -2924,7 +2966,7 @@ impl App {
                 if ui
                     .selectable_label(
                         self.show_side,
-                        iconed(ico::SLIDERS, on(self.show_side, ACCENT), "Setup"),
+                        iconed(ico::SLIDERS, on(self.show_side, ACCENT), "Image"),
                     )
                     .on_hover_text("Open a dataset, pick the view mode")
                     .clicked()
@@ -2932,16 +2974,9 @@ impl App {
                     self.show_side = !self.show_side;
                 }
                 if ui
-                    .selectable_label(self.dev, iconed(ico::BUG, on(self.dev, AMBER), "Dev"))
-                    .on_hover_text("Streaming and ROI diagnostics")
-                    .clicked()
-                {
-                    self.dev = !self.dev;
-                }
-                if ui
                     .selectable_label(
                         self.ann,
-                        iconed(ico::POLYGON, on(self.ann, VIOLET), "Marks"),
+                        iconed(ico::POLYGON, on(self.ann, VIOLET), "Annotations"),
                     )
                     .on_hover_text("Points and shapes drawn on the slice views")
                     .clicked()
@@ -2957,6 +2992,13 @@ impl App {
                     .clicked()
                 {
                     self.help = !self.help;
+                }
+                if ui
+                    .selectable_label(self.dev, iconed(ico::BUG, on(self.dev, AMBER), "Dev"))
+                    .on_hover_text("Streaming and ROI diagnostics")
+                    .clicked()
+                {
+                    self.dev = !self.dev;
                 }
                 ui.separator();
                 let mut activate = None;
@@ -3129,7 +3171,7 @@ impl App {
                 ui.painter().text(
                     rect.center(),
                     egui::Align2::CENTER_CENTER,
-                    "no image shown — open one from Setup",
+                    "no image shown — open one from Image",
                     egui::FontId::proportional(15.0),
                     Color32::from_gray(120),
                 );
@@ -3280,7 +3322,7 @@ impl App {
             // text, and a folder there needs the picker
             let path = cfg!(not(target_arch = "wasm32")) && t.starts_with(['/', '.', '~']);
             // a copied table loads into the image on screen — the host, never a label
-            // overlay, since that is where the marks live. It reads into a vec of its
+            // overlay, since that is where the annotations live. It reads into a vec of its
             // own first: a paste that turns out not to be one must not cost an undo.
             if let Some(d) = self
                 .mode_target()
@@ -3292,7 +3334,7 @@ impl App {
                     (serde_json::from_str::<serde_json::Value>(t), d.dims())
                 {
                     if import(&mut add, &j, dims) > 0 {
-                        d.mark();
+                        d.undo_point();
                         d.anns.append(&mut add);
                         return;
                     }
@@ -3355,18 +3397,19 @@ impl App {
         if fit {
             d.fit();
         }
-        // Marks belong to the image on screen. An overlay's viewport never runs, so a
-        // mark owned by one could never be drawn or picked — route through the host.
+        // Annotations belong to the image on screen. An overlay's viewport never runs, so a
+        // annotation owned by one could never be drawn or picked — route through the host.
         let Some(d) = self.mode_target().map(|i| &mut self.docs[i]) else {
             return;
         };
-        let (cycle, esc, del, back, enter) = ctx.input(|i| {
+        let (cycle, esc, del, back, enter, shift) = ctx.input(|i| {
             (
                 i.key_pressed(A),
                 i.key_pressed(Escape),
                 i.key_pressed(Delete),
                 i.key_pressed(Backspace),
                 i.key_pressed(Enter),
+                i.modifiers.shift,
             )
         });
         if cycle {
@@ -3374,11 +3417,16 @@ impl App {
             d.finish();
             d.tool = TOOLS[(i + 1) % TOOLS.len()].0;
         }
+        // Enter ends what is being drawn; with nothing in flight it closes the
+        // selected stroke instead, which is the only way in from the keyboard
         if enter {
-            d.finish();
+            match (d.draw, d.sel) {
+                (None, Some(i)) => d.close_ann(i),
+                _ => d.finish(),
+            }
         }
         if esc {
-            // one step at a time: drop the half-drawn mark, and only give up the tool
+            // one step at a time: drop the half-drawn annotation, and only give up the tool
             // on a second press. Esc used to throw away both at once.
             match d.draw.take() {
                 Some(i) => {
@@ -3388,9 +3436,27 @@ impl App {
             }
             d.sel = None;
         }
+        // Shift takes one vertex off the shape under the cursor instead of the whole
+        // thing — down to the fewest that shape can still be drawn with
+        if (del || back) && shift {
+            // `hover` is a frame old here — `keys` runs before the canvas rewrites it —
+            // and an annotation may have gone since, so nothing is indexed blind
+            if let Some((i, Some(k))) = d.hover {
+                let least = |a: &Ann| if a.kind == Kind::Polygon { 3 } else { 2 };
+                let ok = d.anns.get(i).is_some_and(|a| {
+                    matches!(a.kind, Kind::Path | Kind::Pencil | Kind::Polygon)
+                        && a.v.len() > least(a)
+                        && k < a.v.len()
+                });
+                if ok {
+                    d.undo_point();
+                    d.anns[i].v.remove(k);
+                }
+            }
+        }
         // Backspace walks a polygon back a vertex; with nothing in flight it deletes,
         // like Delete does
-        if back && d.draw.is_some() {
+        else if back && d.draw.is_some() {
             if let Some(a) = d.draw.and_then(|i| d.anns.get_mut(i)) {
                 if a.v.len() > 1 {
                     a.v.pop();
@@ -3399,7 +3465,7 @@ impl App {
         } else if del || back {
             if let Some(i) = d.sel.take() {
                 if i < d.anns.len() {
-                    d.mark();
+                    d.undo_point();
                     d.anns.remove(i);
                 }
                 d.draw = None;
@@ -3937,7 +4003,7 @@ mod tests {
         Ann::new(kind, v, axis, 0, 0)
     }
 
-    /// The three things a wrong annotation fails silently at: showing a mark on the
+    /// The three things a wrong annotation fails silently at: showing a annotation on the
     /// wrong plane, picking the wrong thing under the cursor, and a fill that does not
     /// cover the shape it belongs to.
     #[test]
@@ -3955,7 +4021,7 @@ mod tests {
         assert!(!on_plane(&a, 0, 1, 0.500, dims), "another timepoint");
 
         // the distance underneath it is in level-0 planes, which is what decides how
-        // far from the slice a ghost of a mark is still drawn
+        // far from the slice a ghost of a annotation is still drawn
         let d = |cross| plane_dist(&a, 0, 0, cross, dims);
         assert!(d(0.5).unwrap() < 0.01, "on the slice");
         assert!(
@@ -4078,7 +4144,7 @@ mod tests {
         assert!(angle(&round) < angle(&corner), "the corner is still sharp");
     }
 
-    /// Sorting the table must not renumber the marks: the export's `id` is a position
+    /// Sorting the table must not renumber the annotations: the export's `id` is a position
     /// in `anns`, so a sort that touched that list would change what paste gives back.
     #[test]
     fn sorting_the_table_does_not_renumber_the_marks() {
@@ -4107,11 +4173,11 @@ mod tests {
         assert_eq!(
             before,
             export(&anns, dims, vox, "µm"),
-            "sorting moved a mark"
+            "sorting moved a annotation"
         );
     }
 
-    /// A copied document read back is the same marks, in the same planes.
+    /// A copied document read back is the same annotations, in the same planes.
     #[test]
     fn annotations_round_trip_through_json() {
         let dims = [100, 100, 100]; // (x, y, z)
@@ -4153,7 +4219,7 @@ mod tests {
         let px: serde_json::Value = serde_json::from_str(&export(&src, dims, vox, "px")).unwrap();
         assert!(px[0]["z_um"].is_null(), "no unit, no micron");
 
-        // the size rides along on every row of its mark. The rectangle spans 0.2 of
+        // the size rides along on every row of its annotation. The rectangle spans 0.2 of
         // 100 voxels in each of y and x — 20 by 20 voxels, at 0.36 µm each.
         assert!(
             j[0]["size"].is_null(),
@@ -4179,8 +4245,12 @@ mod tests {
 
         let mut back = vec![];
         assert_eq!(import(&mut back, &j, dims), 2);
-        assert_eq!(back[1].v.len(), 2, "the rows sharing an id are one mark");
-        // a mark that comes back off its own plane is a mark that never draws
+        assert_eq!(
+            back[1].v.len(),
+            2,
+            "the rows sharing an id are one annotation"
+        );
+        // a annotation that comes back off its own plane is a annotation that never draws
         for (a, b) in src.iter().zip(&back) {
             assert!(
                 on_plane(b, a.axis, a.t, a.v[0][a.axis], dims),

@@ -44,7 +44,7 @@ opens and renders.
 
 ### The top bar
 
-`Setup` shows and hides the sidebar. Next to it is one button per open image — click one
+`Image` shows and hides the sidebar. Next to it is one button per open image — click one
 to show or hide that image's pane. On the right: **sync views** and **scale bar**.
 
 ### Panes
