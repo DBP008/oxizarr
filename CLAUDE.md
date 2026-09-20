@@ -351,11 +351,16 @@ annotation, jumps the crosshair and `t` to it as the menu's "Go to" does, and as
 2D. A *click*, never a drag — a drag out there is still Ortho's to pan and to move the
 crosshair with — and what is pickable is what is *drawn*, so the `FADE` ghosts on nearby
 planes count too; clicking something you can see and having nothing happen is the worse
-answer, and the jump lands you on its plane anyway. Only `App` can switch the mode (it
-owns the default for the next image, and an overlay follows its host), so `Doc::want_2d`
-is a flag `App::update` drains right after `tiles`, which has just made that image
-active so `set_mode` lands on the right one. Drain it with a loop, not `any` — `any`
-short-circuits and would leave a second doc's flag set to fire again next frame.
+answer, and the jump lands you on its plane anyway. It opens the pane too: clicking an
+annotation is asking to work on it. That is the one place the pane opens itself, and it
+is safe here because the layout is changing anyway — in 2D a pane appearing under the
+cursor would shrink the central rect and slide the canvas out from under a gesture.
+
+Only `App` can do any of that (it owns the mode default for the next image, an overlay
+follows its host, and the pane is its own), so `Doc::want_2d` is a flag `App::update`
+drains right after `tiles`, which has just made that image active so `set_mode` lands on
+the right one. Drain it with a loop, not `any` — `any` short-circuits and would leave a
+second doc's flag set to fire again next frame.
 
 **Close** (right-click, or `Enter` on a selected one) turns a path or a pencil stroke
 into a polygon, and **Open** turns it back: drawing, hit testing, the size column and

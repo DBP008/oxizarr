@@ -168,9 +168,10 @@ struct Doc {
     menu: Option<usize>,
     /// Where a two-corner drag began, so Alt can grow the shape about it.
     anchor: [f32; 3],
-    /// Set when an annotation was clicked outside 2D, and drained by `App::update`:
-    /// only `App` can switch the mode, since it owns the default for the next image
-    /// and an overlay follows its host.
+    /// Set when an annotation was clicked outside 2D, and drained by `App::update`,
+    /// which switches to 2D and opens the pane. Only `App` can do either: it owns the
+    /// mode default for the next image, an overlay follows its host, and the pane is
+    /// its own.
     want_2d: bool,
     /// How far a pencil stroke may stray from the hand that drew it, in the image's
     /// own units — so a stroke smooths the same way however far it is zoomed in.
@@ -3956,6 +3957,11 @@ impl eframe::App for App {
         }
         if want {
             self.set_mode(Mode::Two);
+            // clicking an annotation is asking to work on it, so bring the tools out
+            // too. Only on this path: in 2D the pane opening under the cursor would
+            // shrink the central rect and slide the canvas mid-gesture, and here the
+            // layout is changing anyway.
+            self.ann = true;
         }
 
         self.sync_views(self.active);
