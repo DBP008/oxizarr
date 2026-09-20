@@ -1447,28 +1447,46 @@ enum Kind {
     Pencil,
 }
 
-/// The tool palette, in the order `A` cycles through it. `None` is select.
+/// The tool palette, in the order `A` cycles through it. `None` is select. The third
+/// field is what the tool does next: the palette shows it on hover and `Doc::hint`
+/// shows it on the canvas, so the two can never drift apart.
 const TOOLS: [(Option<Kind>, &str, &str); 8] = [
-    (None, ico::CURSOR, "select, move, edit"),
-    (Some(Kind::Point), ico::MAP_PIN, "point: click"),
-    (Some(Kind::Line), ico::LINE_SEGMENT, "line: drag"),
-    (Some(Kind::Rect), ico::RECTANGLE, "rectangle: drag"),
-    (Some(Kind::Ellipse), ico::CIRCLE, "ellipse: drag"),
+    (
+        None,
+        ico::CURSOR,
+        "select — drag a mark to move it, a handle to reshape it",
+    ),
+    (Some(Kind::Point), ico::MAP_PIN, "point — click to place"),
+    (
+        Some(Kind::Line),
+        ico::LINE_SEGMENT,
+        "line — drag two ends · Shift squares it · Alt from the centre",
+    ),
+    (
+        Some(Kind::Rect),
+        ico::RECTANGLE,
+        "rectangle — drag two corners · Shift squares it · Alt from the centre",
+    ),
+    (
+        Some(Kind::Ellipse),
+        ico::CIRCLE,
+        "ellipse — drag two corners · Shift squares it · Alt from the centre",
+    ),
     (
         Some(Kind::Path),
         ico::SCRIBBLE,
-        "path: click per point, Enter ends",
+        "path — click each vertex · Enter ends · Backspace drops one · Esc cancels",
     ),
     (
         Some(Kind::Polygon),
         ico::POLYGON,
-        "polygon: click per point, Enter closes",
+        "polygon — click each vertex · Enter closes · Backspace drops one · Esc cancels",
     ),
     // last, so `from_name` still resolves an imported "path" to `Path`
     (
         Some(Kind::Pencil),
         ico::PENCIL,
-        "pencil: drag to draw freehand",
+        "pencil — drag to draw freehand",
     ),
 ];
 
@@ -1487,15 +1505,7 @@ impl Kind {
         }
     }
     fn from_name(s: &str) -> Option<Kind> {
-        TOOLS
-            .iter()
-            .filter_map(|t| t.0)
-            .find(|k| k.name() == s)
-            .or(if s == "point" {
-                Some(Kind::Point)
-            } else {
-                None
-            })
+        TOOLS.iter().filter_map(|t| t.0).find(|k| k.name() == s)
     }
     /// Vertices arrive one click at a time, and the shape ends only when told to.
     fn freehand(self) -> bool {
@@ -1516,7 +1526,6 @@ struct Ann {
     /// Outline colour. Its *alpha* is the fill's, so one picker covers both and an
     /// unfilled shape is just alpha 0.
     col: Color32,
-    show: bool,
 }
 
 impl Ann {
@@ -1529,7 +1538,6 @@ impl Ann {
             t,
             text: String::new(),
             col: Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), 60),
-            show: true,
         }
     }
 }
@@ -1603,17 +1611,6 @@ fn inside(q: egui::Pos2, p: &[egui::Pos2]) -> bool {
     hit
 }
 
-/// What a pencil stroke keeps of the hand that drew it. `amount` is how far, in
-/// screen pixels, the result may stray from the samples: thin them out first, then
-/// round off what is left. Pixels, because that is what the stroke was drawn in and
-/// what it will be judged in.
-fn smooth_stroke(p: &[egui::Pos2], amount: f32) -> Vec<egui::Pos2> {
-    if amount <= 0.0 {
-        return p.to_vec();
-    }
-    chaikin(&simplify(p, amount))
-}
-
 /// Ramer–Douglas–Peucker: drop every point that was never further than `eps` from the
 /// line its neighbours already describe. A stroke is hundreds of samples and each one
 /// is a row in the exported table.
@@ -1657,11 +1654,8 @@ fn chaikin(p: &[egui::Pos2]) -> Vec<egui::Pos2> {
 
 fn seg_dist(q: egui::Pos2, a: egui::Pos2, b: egui::Pos2) -> f32 {
     let ab = b - a;
-    let t = if ab.length_sq() < 1e-6 {
-        0.0
-    } else {
-        ((q - a).dot(ab) / ab.length_sq()).clamp(0.0, 1.0)
-    };
+    // a zero-length segment divides by the floor and lands on t = 0, which is `a`
+    let t = ((q - a).dot(ab) / ab.length_sq().max(1e-6)).clamp(0.0, 1.0);
     (q - (a + ab * t)).length()
 }
 
@@ -1725,39 +1719,46 @@ fn measure(a: &Ann, e: [f32; 3], unit: &str) -> String {
     }
 }
 
-/// `Color32` stores its channels premultiplied, and a mark's alpha is its fill —
-/// so take the opaque colour, or every exported colour comes out near black.
-fn hex(c: Color32) -> String {
-    let c = c.to_opaque();
-    format!("#{:02x}{:02x}{:02x}", c.r(), c.g(), c.b())
-}
-
-fn unhex(s: &str, alpha: u8) -> Color32 {
-    let s = s.trim_start_matches('#');
-    if s.len() < 6 {
-        return Color32::from_rgba_unmultiplied(255, 255, 255, alpha);
-    }
-    let b = |i: usize| u8::from_str_radix(&s[i..i + 2], 16).unwrap_or(255);
-    Color32::from_rgba_unmultiplied(b(0), b(2), b(4), alpha)
+/// The two-way mapping between a vertex and the screen for one slice viewport, from
+/// the plane mapping `slice` computed. Both halves of the marks layer need it, and a
+/// vertex that maps one way in `ann_input` and another in `ann_draw` is a mark that
+/// does not sit where it was drawn.
+fn plane_map(
+    rect: egui::Rect,
+    axis: usize,
+    off: [f32; 2],
+    scale: [f32; 2],
+    cz: f32,
+) -> (
+    impl Fn(&[f32; 3]) -> egui::Pos2,
+    impl Fn(egui::Pos2) -> [f32; 3],
+) {
+    let (ha, va) = in_plane(axis);
+    let (rw, rh) = (rect.width(), rect.height());
+    (
+        move |q: &[f32; 3]| {
+            egui::pos2(
+                rect.left() + (q[ha] - off[0]) / scale[0] * rw,
+                rect.top() + (q[va] - off[1]) / scale[1] * rh,
+            )
+        },
+        move |p: egui::Pos2| {
+            let mut q = [0.0f32; 3];
+            q[axis] = cz;
+            q[ha] = off[0] + (p.x - rect.left()) / rw * scale[0];
+            q[va] = off[1] + (p.y - rect.top()) / rh * scale[1];
+            q
+        },
+    )
 }
 
 impl Doc {
     /// What the live tool does next. The half of "the tool stays live" that keeps it
-    /// from being a trap: the canvas and the pane both say so.
-    fn hint(&self) -> Option<String> {
-        let k = self.tool?;
-        Some(match k {
-            Kind::Point => "point — click to place".into(),
-            Kind::Pencil => "pencil — drag to draw freehand".into(),
-            k if k.freehand() => format!(
-                "{} — click each vertex · Enter closes · Backspace drops one · Esc cancels",
-                k.name()
-            ),
-            k => format!(
-                "{} — drag two corners · Shift squares it · Alt from the centre",
-                k.name()
-            ),
-        })
+    /// from being a trap: the canvas and the pane both say so. `None` is select, which
+    /// is not modal and so says nothing on the canvas.
+    fn hint(&self) -> Option<&'static str> {
+        self.tool?;
+        TOOLS.iter().find(|t| t.0 == self.tool).map(|t| t.2)
     }
 
     /// An undo point, taken *before* whatever is about to change the marks. Snapshots,
@@ -1779,13 +1780,14 @@ impl Doc {
     /// enough vertices to be one.
     fn finish(&mut self) {
         let Some(i) = self.draw.take() else { return };
-        let a = &mut self.anns[i];
-        // the second click of a double-click already added a vertex on top of the last
-        if a.v.len() > 2 && a.v[a.v.len() - 1] == a.v[a.v.len() - 2] {
-            a.v.pop();
-        }
-        let need = if a.kind == Kind::Polygon { 3 } else { 2 };
-        if a.v.len() < need {
+        // `double_clicked` implies `clicked`, and the double-click arm runs instead of
+        // the one that pushes, so the finishing click never leaves a vertex behind
+        let need = if self.anns[i].kind == Kind::Polygon {
+            3
+        } else {
+            2
+        };
+        if self.anns[i].v.len() < need {
             self.anns.remove(i);
             self.sel = None;
         }
@@ -1811,20 +1813,8 @@ impl Doc {
         let (ha, va) = in_plane(axis);
         let (rw, rh) = (rect.width(), rect.height());
         let (cz, t, dims) = (self.cross[axis], self.t, self.dims().unwrap_or([1; 3]));
-        let sp = |q: &[f32; 3]| {
-            egui::pos2(
-                rect.left() + (q[ha] - off[0]) / scale[0] * rw,
-                rect.top() + (q[va] - off[1]) / scale[1] * rh,
-            )
-        };
+        let (sp, un) = plane_map(rect, axis, off, scale, cz);
         let on = |a: &Ann| on_plane(a, axis, t, cz, dims);
-        let un = |p: egui::Pos2| {
-            let mut q = [0.0f32; 3];
-            q[axis] = cz;
-            q[ha] = off[0] + (p.x - rect.left()) / rw * scale[0];
-            q[va] = off[1] + (p.y - rect.top()) / rh * scale[1];
-            q
-        };
 
         // What the cursor is over, every frame — the table reads this too, so hovering
         // a mark lights its row. Cleared once a frame in `update`, never here: the
@@ -1916,17 +1906,14 @@ impl Doc {
                         }
                         // shift squares it off, alt grows it about where the drag began
                         if a.v.len() == 2 && k == 1 {
+                            // square in *pixels*: the mapping is linear per axis, so
+                            // the longer side measured on screen is the side to copy
                             if mods.shift {
-                                let (p0, p1) = (sp(&a.v[0]), sp(&a.v[1]));
-                                let e = p1 - p0;
-                                let m = e.x.abs().max(e.y.abs());
-                                let sq = un(p0
-                                    + Vec2::new(
-                                        m * if e.x < 0.0 { -1.0 } else { 1.0 },
-                                        m * if e.y < 0.0 { -1.0 } else { 1.0 },
-                                    ));
-                                a.v[1][ha] = sq[ha];
-                                a.v[1][va] = sq[va];
+                                let (dh, dv) = (a.v[1][ha] - a.v[0][ha], a.v[1][va] - a.v[0][va]);
+                                let (fh, fv) = (rw / scale[0], rh / scale[1]);
+                                let m = (dh * fh).abs().max((dv * fv).abs());
+                                a.v[1][ha] = a.v[0][ha] + m / fh * dh.signum();
+                                a.v[1][va] = a.v[0][va] + m / fv * dv.signum();
                             }
                             if mods.alt {
                                 a.v[0][ha] = 2.0 * anchor[ha] - a.v[1][ha];
@@ -1952,11 +1939,17 @@ impl Doc {
                         self.anns.remove(i);
                         self.sel = None;
                     }
-                    Some(a) => {
+                    // thin the samples out, then round off what is left — in screen
+                    // pixels, because that is what the stroke was drawn in. At zero
+                    // tolerance the samples are already the answer.
+                    Some(a) if smooth > 0.0 => {
                         let px: Vec<egui::Pos2> = a.v.iter().map(&sp).collect();
-                        a.v = smooth_stroke(&px, smooth).iter().map(|&q| un(q)).collect();
+                        a.v = chaikin(&simplify(&px, smooth))
+                            .iter()
+                            .map(|&q| un(q))
+                            .collect();
                     }
-                    None => {}
+                    _ => {}
                 }
             }
             // a tool click that never moved leaves a zero-size shape behind
@@ -2020,15 +2013,9 @@ impl Doc {
                 }
                 return;
             };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(self.anns[i].kind.name()).strong());
-                ui.color_edit_button_srgba(&mut self.anns[i].col);
-            });
-            ui.add(
-                egui::TextEdit::singleline(&mut self.anns[i].text)
-                    .desired_width(f32::INFINITY)
-                    .hint_text("label"),
-            );
+            // colour and label belong to the table row; the menu is the three things
+            // only it offers
+            ui.label(RichText::new(self.anns[i].kind.name()).strong());
             if ui.button(iconed(ico::CROSSHAIR, ACCENT, "Go to")).clicked() {
                 self.sel = Some(i);
                 (self.cross, self.t) = (self.anns[i].v[0], self.anns[i].t);
@@ -2067,15 +2054,8 @@ impl Doc {
         scale: [f32; 2],
         hover: Option<egui::Pos2>,
     ) {
-        let (ha, va) = in_plane(axis);
-        let (rw, rh) = (rect.width(), rect.height());
         let (cz, t, dims) = (self.cross[axis], self.t, self.dims().unwrap_or([1; 3]));
-        let sp = |q: &[f32; 3]| {
-            egui::pos2(
-                rect.left() + (q[ha] - off[0]) / scale[0] * rw,
-                rect.top() + (q[va] - off[1]) / scale[1] * rh,
-            )
-        };
+        let (sp, _) = plane_map(rect, axis, off, scale, cz);
         let paint = ui.painter().with_clip_rect(rect);
         for (i, a) in self.anns.iter().enumerate() {
             let Some(d) = plane_dist(a, axis, t, cz, dims).filter(|d| *d < 0.5 + FADE) else {
@@ -2102,16 +2082,14 @@ impl Doc {
                     p.push(h);
                 }
             }
-            let stroke = egui::Stroke::new(
-                if sel {
-                    2.5_f32
-                } else if hot {
-                    2.0
-                } else {
-                    1.5
-                },
-                line,
-            );
+            let w: f32 = if sel {
+                2.5
+            } else if hot {
+                2.0
+            } else {
+                1.5
+            };
+            let stroke = egui::Stroke::new(w, line);
             match a.kind {
                 Kind::Point => {
                     paint.circle(p[0], 5.0, fill, stroke);
@@ -2232,8 +2210,7 @@ fn export(anns: &[Ann], dims: [usize; 3], vox: [f32; 3], unit: &str) -> String {
                 "vertex": n,
                 "axis": a.axis,
                 "label": a.text,
-                "color": hex(a.col),
-                "fill": a.col.a(),
+                "color": a.col.to_hex(),
                 "t": a.t,
                 "z": z, "y": y, "x": x,
                 "z_um": phys(z, 0), "y_um": phys(y, 1), "x_um": phys(x, 2),
@@ -2283,7 +2260,6 @@ fn import(anns: &mut Vec<Ann>, j: &serde_json::Value, dims: [usize; 3]) -> usize
                 continue;
             }
         }
-        let alpha = u("fill", 60) as u8;
         anns.push(Ann {
             kind: g("shape_type")
                 .and_then(|v| v.as_str())
@@ -2296,11 +2272,10 @@ fn import(anns: &mut Vec<Ann>, j: &serde_json::Value, dims: [usize; 3]) -> usize
                 .and_then(|v| v.as_str())
                 .unwrap_or("")
                 .to_string(),
-            col: unhex(
-                g("color").and_then(|v| v.as_str()).unwrap_or("#ffffff"),
-                alpha,
-            ),
-            show: true,
+            col: g("color")
+                .and_then(|v| v.as_str())
+                .and_then(|s| Color32::from_hex(s).ok())
+                .unwrap_or(Color32::from_rgba_unmultiplied(255, 255, 255, 60)),
         });
         prev = id.map(|id| (id, anns.len() - 1));
     }
@@ -2342,11 +2317,10 @@ fn pick(
 const FADE: f32 = 4.0;
 
 /// How far this mark is from the slice on screen, **in level-0 planes**, or `None` if
-/// it belongs to another plane axis, another timepoint, or is hidden. `dims` is
-/// (x, y, z) and view order is its reverse — get the `2 - axis` wrong and marks either
-/// all show or none do.
+/// it belongs to another plane axis or another timepoint. `dims` is (x, y, z) and view
+/// order is its reverse — get the `2 - axis` wrong and marks either all show or none do.
 fn plane_dist(a: &Ann, axis: usize, t: usize, cross: f32, dims: [usize; 3]) -> Option<f32> {
-    (a.show && a.axis == axis && a.t == t)
+    (a.axis == axis && a.t == t)
         .then(|| (a.v[0][axis] - cross).abs() * dims[2 - axis].max(1) as f32)
 }
 
@@ -2432,10 +2406,8 @@ pub struct App {
     show_side: bool,
     dev: bool,
     help: bool,
-    /// The marks pane: shown, docked to the right rather than floating, and the
-    /// table's sort column with its direction.
+    /// The marks pane: shown, and the table's sort column with its direction.
     ann: bool,
-    ann_dock: bool,
     ann_sort: (u8, bool),
     scalebar: bool,
     /// Pan and zoom move together for images of the same size.
@@ -2482,7 +2454,6 @@ impl App {
             dev: false,
             help: false,
             ann: false,
-            ann_dock: true,
             ann_sort: (0, true),
             scalebar: true,
             sync: true,
@@ -2701,35 +2672,25 @@ impl App {
     }
 
     /// The marks pane: tool palette, a line saying what the tool does, the table, and
-    /// the clipboard. Floating, or snapped to the right edge — `SidePanel` shrinks the
-    /// canvas for free, which a `Window` over it could never do.
+    /// the clipboard. Snapped to the right edge, because a `SidePanel` shrinks the
+    /// central rect for free and a `Window` over it would cover the canvas.
     fn ann_panel(&mut self, ctx: &egui::Context) {
         if !self.ann {
             return;
         }
-        if self.ann_dock {
-            egui::SidePanel::right("marks")
-                // Fixed, not resizable: the striped table asks for the full width it is
-                // given *plus* its scrollbar, so any resizable panel grows by ~10 px the
-                // first time a mark appears — which slides the whole palette sideways
-                // under the cursor. The columns do not resize either, so there is
-                // nothing here a drag handle would buy.
-                .exact_width(440.0)
-                .resizable(false)
-                .show(ctx, |ui| self.ann_body(ui, ctx));
-        } else {
-            let mut open = true;
-            egui::Window::new(iconed(ico::POLYGON, ACCENT, "  Marks"))
-                .open(&mut open)
-                .default_pos([260.0, 120.0])
-                .default_width(380.0)
-                .show(ctx, |ui| self.ann_body(ui, ctx));
-            self.ann = open;
-        }
+        egui::SidePanel::right("marks")
+            // Fixed, not resizable: the striped table asks for the full width it is
+            // given *plus* its scrollbar, so any resizable panel grows by ~10 px the
+            // first time a mark appears — which slides the whole palette sideways
+            // under the cursor. The columns do not resize either, so there is
+            // nothing here a drag handle would buy.
+            .exact_width(440.0)
+            .resizable(false)
+            .show(ctx, |ui| self.ann_body(ui, ctx));
     }
 
     fn ann_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        let (mut sort, mut dock) = (self.ann_sort, self.ann_dock);
+        let mut sort = self.ann_sort;
         // marks belong to the image on screen: a label overlay's viewport never runs,
         // so a mark owned by one could never be drawn or picked
         let target = self.mode_target();
@@ -2748,53 +2709,29 @@ impl App {
         let d = &mut self.docs[di];
 
         let flat = d.mode == Mode::Two;
-        ui.horizontal(|ui| {
-            ui.add_enabled_ui(flat, |ui| {
-                ui.horizontal(|ui| {
-                    for (k, glyph, tip) in TOOLS {
-                        let sel = d.tool == k;
-                        if ui
-                            .selectable_label(sel, iconed(glyph, on(sel, ACCENT), ""))
-                            .on_hover_text(tip)
-                            .clicked()
-                        {
-                            d.finish();
-                            d.tool = if sel { None } else { k };
-                        }
+        ui.add_enabled_ui(flat, |ui| {
+            ui.horizontal(|ui| {
+                for (k, glyph, tip) in TOOLS {
+                    let sel = d.tool == k;
+                    if ui
+                        .selectable_label(sel, iconed(glyph, on(sel, ACCENT), ""))
+                        .on_hover_text(tip)
+                        .clicked()
+                    {
+                        d.finish();
+                        d.tool = if sel { None } else { k };
                     }
-                });
-            });
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let g = if dock {
-                    ico::PUSH_PIN_SLASH
-                } else {
-                    ico::PUSH_PIN
-                };
-                if ui
-                    .selectable_label(false, iconed(g, ACCENT, ""))
-                    .on_hover_text(if dock {
-                        "Float the pane"
-                    } else {
-                        "Snap to the right"
-                    })
-                    .clicked()
-                {
-                    dock = !dock;
                 }
             });
         });
         if flat {
-            ui.label(
-                RichText::new(d.hint().unwrap_or_else(|| {
-                    "select — drag a mark to move it, a handle to reshape it".into()
-                }))
-                .small()
-                .color(if d.tool.is_some() {
+            ui.label(RichText::new(d.hint().unwrap_or(TOOLS[0].2)).small().color(
+                if d.tool.is_some() {
                     AMBER
                 } else {
                     Color32::from_gray(140)
-                }),
-            );
+                },
+            ));
         } else {
             // they are still drawn in Ortho, just not editable there
             ui.label(
@@ -2853,12 +2790,11 @@ impl App {
                 .auto_shrink([false, true])
                 .show(ui, |ui| {
                     egui::Grid::new("marks")
-                        .num_columns(8)
+                        .num_columns(7)
                         .striped(true)
                         .min_col_width(0.0)
                         .spacing([6.0, 4.0])
                         .show(ui, |ui| {
-                            ui.label("");
                             ui.label("");
                             head(ui, 1, "kind");
                             head(ui, 2, "label");
@@ -2876,13 +2812,6 @@ impl App {
                                     (measure(a, e, &unit), a.t, plane_of(a, dims))
                                 };
                                 let a = &mut d.anns[i];
-                                let eye = if a.show { ico::EYE } else { ico::EYE_SLASH };
-                                if ui
-                                    .selectable_label(a.show, iconed(eye, on(a.show, ACCENT), ""))
-                                    .clicked()
-                                {
-                                    a.show = !a.show;
-                                }
                                 ui.color_edit_button_srgba(&mut a.col)
                                     .on_hover_text("Outline colour; its alpha is the fill");
                                 let mut row = ui
@@ -2986,7 +2915,7 @@ impl App {
                 .small()
                 .color(Color32::from_gray(140)),
         );
-        (self.ann_sort, self.ann_dock) = (sort, dock);
+        self.ann_sort = sort;
     }
 
     fn top_bar(&mut self, ctx: &egui::Context) {
@@ -3351,17 +3280,20 @@ impl App {
             // text, and a folder there needs the picker
             let path = cfg!(not(target_arch = "wasm32")) && t.starts_with(['/', '.', '~']);
             // a copied table loads into the image on screen — the host, never a label
-            // overlay, since that is where the marks live
+            // overlay, since that is where the marks live. It reads into a vec of its
+            // own first: a paste that turns out not to be one must not cost an undo.
             if let Some(d) = self
                 .mode_target()
                 .map(|i| &mut self.docs[i])
-                .filter(|_| !ctx.wants_keyboard_input())
+                .filter(|_| t.starts_with('[') && !ctx.wants_keyboard_input())
             {
+                let mut add = vec![];
                 if let (Ok(j), Some(dims)) =
                     (serde_json::from_str::<serde_json::Value>(t), d.dims())
                 {
-                    d.mark();
-                    if import(&mut d.anns, &j, dims) > 0 {
+                    if import(&mut add, &j, dims) > 0 {
+                        d.mark();
+                        d.anns.append(&mut add);
                         return;
                     }
                 }
@@ -3380,7 +3312,7 @@ impl App {
             return;
         }
         use egui::Key::*;
-        let (dz, dt, space, mode, fit, ann) = ctx.input(|i| {
+        let (dz, dt, space, mode, fit) = ctx.input(|i| {
             let p = |k| i.key_pressed(k) as i32;
             (
                 p(ArrowUp) + p(Period) - p(ArrowDown) - p(Comma),
@@ -3391,25 +3323,16 @@ impl App {
                     .position(|&k| i.key_pressed(k))
                     .map(|j| [Mode::Two, Mode::Ortho, Mode::Three][j]),
                 i.key_pressed(F),
-                (
-                    i.key_pressed(A),
-                    i.key_pressed(Escape),
-                    i.key_pressed(Delete),
-                    i.key_pressed(Backspace),
-                    i.key_pressed(Enter),
-                ),
             )
         });
         // Tab is egui's focus key: take the event away from it, or a second press
         // parks the focus in the URL field and the whole keyboard goes quiet
         let tab = ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Tab));
         // `consume_shortcut` is the spelling that gets the Ctrl/Cmd mapping right —
-        // reading `modifiers.command` by hand does not fire in the browser. Both
-        // spellings, since COMMAND is mac_cmd on a Mac and Ctrl everywhere else.
+        // reading `modifiers.command` by hand does not fire in the browser. COMMAND is
+        // mac_cmd on a Mac and Ctrl everywhere else, so it is the only one needed.
         let undo = ctx.input_mut(|i| {
-            [egui::Modifiers::COMMAND, egui::Modifiers::CTRL]
-                .iter()
-                .any(|m| i.consume_shortcut(&egui::KeyboardShortcut::new(*m, Z)))
+            i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, Z))
         });
         if tab {
             self.show_side = !self.show_side;
@@ -3437,7 +3360,15 @@ impl App {
         let Some(d) = self.mode_target().map(|i| &mut self.docs[i]) else {
             return;
         };
-        let (cycle, esc, del, back, enter) = ann;
+        let (cycle, esc, del, back, enter) = ctx.input(|i| {
+            (
+                i.key_pressed(A),
+                i.key_pressed(Escape),
+                i.key_pressed(Delete),
+                i.key_pressed(Backspace),
+                i.key_pressed(Enter),
+            )
+        });
         if cycle {
             let i = TOOLS.iter().position(|t| t.0 == d.tool).unwrap_or(0);
             d.finish();
@@ -4034,13 +3965,6 @@ mod tests {
         );
         assert!(d(0.55).unwrap() > FADE, "five planes is past the fade");
         assert_eq!(plane_dist(&a, 0, 1, 0.5, dims), None, "another timepoint");
-        let mut hidden = ann(Kind::Point, vec![[0.5, 0.5, 0.5]], 0);
-        hidden.show = false;
-        assert_eq!(
-            plane_dist(&hidden, 0, 0, 0.5, dims),
-            None,
-            "hidden is nowhere"
-        );
         // the x-normal view indexes the same coordinate against 10 columns, not 100:
         // read dims the wrong way round and this one disappears
         let b = ann(Kind::Point, vec![[0.5, 0.5, 0.500]], 2);
@@ -4152,9 +4076,6 @@ mod tests {
                 .fold(0.0_f32, f32::max)
         };
         assert!(angle(&round) < angle(&corner), "the corner is still sharp");
-
-        // and the whole thing is a no-op at zero
-        assert_eq!(smooth_stroke(&jitter, 0.0), jitter);
     }
 
     /// Sorting the table must not renumber the marks: the export's `id` is a position
@@ -4272,7 +4193,7 @@ mod tests {
         assert_eq!(back[1].text, "cell");
         // the stored channels are premultiplied, so a colour that survives the trip
         // is a colour both halves of it agreed on
-        assert_eq!(hex(back[1].col), hex(src[1].col));
+        assert_eq!(back[1].col.to_hex(), src[1].col.to_hex());
         assert_eq!(back[1].col.a(), src[1].col.a());
         for (a, b) in src.iter().zip(&back) {
             assert_eq!(a.kind, b.kind);

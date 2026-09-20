@@ -338,72 +338,37 @@ Points and shapes drawn on the slice views, with napari's tool vocabulary. Nothi
 written to the store — `Store` is read-only, and there is no settled OME-NGFF geometry
 layout to conform to — so marks round-trip through the clipboard as JSON.
 
-One `Ann` covers every tool. napari splits Points and Shapes into two layers because a
-layer is one ndarray of fixed width; there is no array here, so there is no reason to
-split. Vertices are normalised and in **view order (z, y, x)**, the same order as
-`Doc::cross`, so the plane axes index them directly; `axis` is the plane the mark was
-drawn on and `v[i][axis]` is that plane. On `Doc`: `anns`, `tool` (`None` is select),
-`sel`, and `draw` — the mark being built a vertex at a time. That is the whole state.
+One `Ann` covers every tool, and the rest of the state is four fields on `Doc`: `anns`,
+`tool` (`None` is select), `sel`, and `draw`, the mark being built a vertex at a time.
+Vertices are normalised and in **view order (z, y, x)**, the same order as `Doc::cross`.
+Both halves live in `Doc::slice`, which already has the plane mapping: `ann_input`
+before the pan/crosshair block, `ann_draw` after the paint callback. Marking is 2D only
+— Ortho would draw on three planes at once through one crosshair, and the volume view
+has no plane at all.
 
-**Where it plugs in.** `Doc::slice` already has the mapping both ways, so both halves
-live there: `ann_input` runs *before* the pan/crosshair block and claims the drag
-(`Drag::Ann(i, vertex)`) when a tool is live or a mark is under the cursor; `ann_draw`
-runs after the paint callback, so marks sit on top of the pixels. `ann_input` **returns
-whether it took the click**, and the crosshair and `fit()` are guarded off on that plus
-a live tool — otherwise clicking a mark to select it also moves the crosshair. A mark
-is drawn only in the plane it was made on.
+Three traps, none of them local to the function that trips over them:
 
-**Marking is 2D only.** `ann_input` returns immediately outside `Mode::Two`, and
-`set_mode` drops the live tool on the way out. Ortho would let you draw on three planes
-at once through one crosshair, and the volume view has no plane at all — it would need
-unprojection through `inv_vp` and a depth answer nothing else asks for. Marks are still
-*drawn* in Ortho's panels, just not editable there, and the pane greys its palette out
-and says so.
-
-**The host owns the marks.** An overlay doc's `slice()` never runs — `App::tiles`
-filters `overlay_on.is_none()` and overlays go through `draw_over` — so a mark owned by
-a label layer could never be drawn or picked. Every entry point therefore resolves
-through `App::mode_target()` (the active doc, or its host): the keys, the pane and the
-paste branch. Route one of them off `self.active` again and the tools go quiet the
-moment someone clicks the labels row.
-
-**`plane_dist` is the trap.** `dims` is (x, y, z) and view order is its reverse, so the
-distance is `|v[0][axis] - cross| * dims[2 - axis]`, in level-0 planes. Get the
-`2 - axis` wrong and either every mark shows in every plane or none of them ever
-appear. `on_plane` is that distance under half a voxel and is what picking uses;
-drawing is looser by `FADE` (4 planes), painting neighbours as ghosts with
-`Color32::gamma_multiply` — `Color32` is premultiplied, so fading is never a new alpha.
-
-**The pencil** is a `Kind` of its own but exports as `"path"` — only the way it is
-drawn differs, so it sits last in `TOOLS` and `Kind::from_name` still resolves an
-imported `"path"` to `Path`. It collects a point every 2 screen pixels for as long as
-the button is down (`Drag::Pencil`), then on release runs `smooth_stroke`: RDP
-(`simplify`) to drop the samples that never strayed further than the slider's
-tolerance, then one Chaikin pass to round off what is left. Pixels, not normalised
-units, because that is what the stroke was drawn in and what it will be judged in. The
-slider is the tolerance, 0 keeps every sample, and a 60-sample shaky stroke comes back
-as a dozen vertices — which matters, since every vertex is a row in the export.
-
-**`Drag::on_mark` is the trap.** `slice` takes the drag back for panning unless the
-marks layer claims it, so every drag variant the marks own has to be in that one
-predicate. Miss one and the tool half-works: the stroke starts and the view pans.
-
-**Fills.** Fill first, outline over it; the alpha of `Ann::col` *is* the fill's, so one
-picker covers both and an unfilled shape is just alpha 0. `Shape::convex_polygon` is
-only correct while the polygon is convex, and an outline drawn around a cell usually is
-not, so a polygon is triangulated by ear clipping into a `Mesh`. The point-in-triangle
-and winding tests that needs give `inside()` for free, which is what makes clicking the
-middle of a filled region select it.
+* **`plane_dist` and `2 - axis`.** `dims` is (x, y, z) and view order is its reverse,
+  so the distance is `|v[0][axis] - cross| * dims[2 - axis]`, in level-0 planes. Get it
+  wrong and either every mark shows in every plane or none of them ever appear.
+* **`Drag::on_mark`.** `slice` takes the drag back for panning unless the marks layer
+  claims it, so every drag variant the marks own has to be in that one predicate. Miss
+  one and the tool half-works: the stroke starts and the view pans.
+* **`App::mode_target()`.** An overlay doc's `slice()` never runs — `App::tiles` filters
+  `overlay_on.is_none()` — so a mark owned by a label layer could never be drawn or
+  picked. The keys, the pane and the paste branch all resolve through the host. Route
+  one of them off `self.active` again and the tools go quiet the moment someone clicks
+  the labels row.
 
 **Round-trip, as a dataframe.** `export` writes **one row per vertex**, carrying both
 the level-0 pixel index and the physical position of every dimension, so the clipboard
 is a table rather than a document:
 
-| id | shape_type | vertex | axis | label | color | fill | t | z | y | x | z_um | y_um | x_um | size | size_unit |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 0 | rectangle | 0 | 0 | | #e1aa55 | 60 | 0 | 118 | 89.37 | 85.94 | 59.02 | 32.21 | 30.97 | 318.27 | µm² |
-| 0 | rectangle | 1 | 0 | | #e1aa55 | 60 | 0 | 118 | 132.24 | 143.10 | 59.02 | 47.66 | 51.57 | 318.27 | µm² |
-| 1 | point | 0 | 0 | | #77c488 | 60 | 0 | 118 | 179.87 | 174.85 | 59.02 | 64.82 | 63.02 | | |
+| id | shape_type | vertex | axis | label | color | t | z | y | x | z_um | y_um | x_um | size | size_unit |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 0 | rectangle | 0 | 0 | | #e1aa553c | 0 | 118 | 89.37 | 85.94 | 59.02 | 32.21 | 30.97 | 318.27 | µm² |
+| 0 | rectangle | 1 | 0 | | #e1aa553c | 0 | 118 | 132.24 | 143.10 | 59.02 | 47.66 | 51.57 | 318.27 | µm² |
+| 1 | point | 0 | 0 | | #77c4883c | 0 | 118 | 179.87 | 174.85 | 59.02 | 64.82 | 63.02 | | |
 
 ```python
 df = pd.DataFrame(json.loads(text))
@@ -413,53 +378,30 @@ viewer.add_shapes([d[list("tzyx")].values for _, d in g],
 viewer.add_points(df[df.shape_type == "point"][list("tzyx")].values)
 ```
 
-Rows sharing an `id` are one mark, in vertex order — that is all `import` needs, and a
-row with no `id` is a mark of its own. The per-mark columns (`shape_type`, `label`,
-`color`, `size`) repeat on every row, which is what makes it a dataframe and not a
-document. `size` is `size_of`: the length of a line or path, the area of a region, and
-null for a point, which is neither — the same number the sidebar shows, except that the
-sidebar lets a length climb the metric ladder and a column may not. An area takes the
-micron conversion **twice**, so a nanometre store's µm² are not out by a factor of a
-thousand.
-The micron columns are output only; the pixel index is the coordinate, and `z_um` is
-`z * voxel_z` converted through `LADDER` (`um_per`). A store that declares no physical
-unit measures in pixels and gets **nulls** there rather than a made-up number.
+Rows sharing an `id` are one mark, in vertex order — that is all `import` needs. `color`
+is `Color32::to_hex`, `#rrggbbaa`, and its alpha *is* the fill: one picker covers both
+and an unfilled shape is just alpha 0. `size` is `size_of`, and an area takes the micron
+conversion **twice**, so a nanometre store's µm² are not out by a factor of a thousand.
+The micron columns are output only, and a store with no declared unit gets **nulls**
+there rather than a made-up number.
 
 napari puts pixel *centres* on integers, so a normalised coordinate loses a half on the
 way out and gains it back on the way in. The **plane axis is snapped** to its slice and
 the in-plane ones stay fractional: round the plane axis the naive way and a mark can
 come back half a voxel out, which is exactly the `on_plane` tolerance — it pastes
-successfully and never draws. Import reuses the paste branch in `App::dropped`, ahead
-of the URL check and behind the same `wants_keyboard_input` guard, so pasting a label
-into a text field does not import it.
+successfully and never draws.
 
-**The pane.** Everything but the drawing lives in `App::ann_panel`, toggled from the
-top bar: one body (`ann_body`) shown either as `SidePanel::right` or as a floating
-`Window`, flipped by the pin. Docking is not decoration — a right panel shrinks the
-central rect, so the canvas is never covered.
-
-The table is a hand-rolled `Grid` in a `ScrollArea`, because `egui_extras` is not a
-dependency here and `TableBuilder` would make it one. Two rules in it:
-
-* **Sort an index vec, never `anns`** (`sort_order`). The export's `id` is a position
-  in that list, so sorting the list itself would renumber every mark.
-* **The table scrolls horizontally on purpose.** Let the row set the panel's minimum
-  width and the pane grows the first time a mark appears, moving every button out from
-  under the cursor. That is also why `kind` is the tool's glyph and not its name.
-
-`Doc::hover` is the two-way selection sync: the canvas writes it from `pick`, a row
-writes it from `hovered()`, and both read it. The pane paints *before* the canvas, so
-whoever writes it also calls `request_repaint` — without that the highlight only ever
-appears while the mouse is still moving.
-
-**Undo** is `egui::util::undoer::Undoer<Vec<Ann>>`, whole-list snapshots taken by
-`Doc::mark()` before anything that changes the marks. `Ctrl+Z` has to go through
-`consume_shortcut`: reading `modifiers.command` by hand never fires in the browser.
-Esc cancels a half-drawn shape first and only drops the tool on a second press, and
-Backspace walks a polygon back a vertex before it starts deleting marks.
+**The pane** (`App::ann_panel`) is a `SidePanel::right`, not a window: a right panel
+shrinks the central rect, so the canvas is never covered. Its table is a hand-rolled
+`Grid`, because `egui_extras` is not a dependency here and `TableBuilder` would make it
+one, and it **sorts an index vec, never `anns`** (`sort_order`) — the export's `id` is a
+position in that list. `Doc::hover` is the two-way selection sync between the table and
+the canvas; the pane paints *before* the canvas, so whoever writes it also calls
+`request_repaint`, or the highlight only appears while the mouse is still moving.
 
 Deliberately not done: rotation handles (a rotated rectangle is a 4-vertex polygon),
-redo, drag-to-reorder rows, 3D shapes, layers, holes in polygons, writing to the store.
+redo, drag-to-reorder rows, 3D shapes, layers, holes in polygons, per-mark visibility,
+a floating pane, writing to the store.
 
 ## Input and the front of it
 
