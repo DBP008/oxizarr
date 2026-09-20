@@ -178,6 +178,10 @@ struct Doc {
     /// Set from the voxel size when the image opens, since a nanometre store and a
     /// micrometre one have nothing in common on this scale.
     smooth: f32,
+    /// How far the wand's traced outline is rounded off, in the image's own units and
+    /// for the same reason as `smooth`. This one *moves* vertices — RDP only ever drops
+    /// them, so without it a staircase thins into a coarser staircase.
+    wand_smooth: f32,
     /// Whole-list snapshots, pushed at gesture boundaries (see `Doc::annotation`).
     undo: egui::util::undoer::Undoer<Vec<Ann>>,
 }
@@ -250,6 +254,7 @@ impl Doc {
             anchor: [0.0; 3],
             want_2d: false,
             smooth: 0.0,
+            wand_smooth: 0.0,
             undo: Default::default(),
         }
     }
@@ -483,8 +488,10 @@ impl Doc {
             self.title = img.name.clone();
         }
         // the pencil's tolerance is in this image's units, so it only has a sensible
-        // default once the voxel size is known: two voxels across
+        // default once the voxel size is known: two voxels across. The wand's rounding
+        // is the same length for the same reason.
         self.smooth = 2.0 * v[2];
+        self.wand_smooth = 2.0 * v[2];
         // the coarsest level is the whole-image context texture
         self.base_level = img.levels.len() - 1;
         let nc = img.channels.len().max(1);
@@ -1700,6 +1707,68 @@ fn thin(ring: Vec<egui::Pos2>, eps: f32) -> Vec<egui::Pos2> {
     if out.len() < 3 { ring } else { out }
 }
 
+/// A closed ring resampled at one grid unit and blurred with a Gaussian of `sigma`,
+/// also in grid units. What RDP cannot do: `thin` only ever *drops* vertices, so a
+/// traced staircase thins into a coarser staircase. This moves them.
+///
+/// **Resampling first is what makes `sigma` a length.** `trace` emits one vertex per
+/// *corner*, so the spacing runs from one unit along a staircase to the whole length of
+/// a straight edge; convolving that directly weighs an edge's two endpoints as heavily
+/// as every step of the stairs — it drags the straight parts off their pixels while
+/// barely touching the blocky ones.
+///
+// ponytail: one wide Gaussian pass plus an area-restoring scale, not Taubin's lambda|mu
+// iteration. The scale is exact on the area the size column reports and approximate
+// everywhere else; reach for Taubin if the *shape* of a thin region starts to matter.
+fn blur_ring(ring: &[egui::Pos2], sigma: f32) -> Vec<egui::Pos2> {
+    if sigma <= 0.0 || ring.len() < 3 {
+        return ring.to_vec();
+    }
+    let n = ring.len();
+    // arc length round the closed ring, the last -> first segment included
+    let seg: Vec<f32> = (0..n).map(|i| (ring[(i + 1) % n] - ring[i]).length()).collect();
+    let perim: f32 = seg.iter().sum();
+    let m = perim.round() as usize;
+    if m < 8 {
+        return ring.to_vec(); // a one-pixel click is a 4-vertex square; nothing to round
+    }
+    // one sample per grid unit, so the kernel below measures in grid units too
+    let (mut at, mut acc) = (0usize, 0.0f32);
+    let mut pts = Vec::with_capacity(m);
+    for i in 0..m {
+        let want = i as f32 * perim / m as f32;
+        while at + 1 < n && acc + seg[at] < want {
+            acc += seg[at];
+            at += 1;
+        }
+        let t = ((want - acc) / seg[at].max(1e-6)).clamp(0.0, 1.0);
+        pts.push(ring[at] + (ring[(at + 1) % n] - ring[at]) * t);
+    }
+    let r = ((3.0 * sigma).ceil() as usize).clamp(1, m / 2 - 1);
+    let w: Vec<f32> = (0..=r).map(|k| (-((k * k) as f32) / (2.0 * sigma * sigma)).exp()).collect();
+    let sum: f32 = w[0] + 2.0 * w[1..].iter().sum::<f32>();
+    let out: Vec<egui::Pos2> = (0..m)
+        .map(|i| {
+            let mut v = pts[i].to_vec2() * w[0];
+            for k in 1..=r {
+                v += (pts[(i + k) % m].to_vec2() + pts[(i + m - k) % m].to_vec2()) * w[k];
+            }
+            (v / sum).to_pos2()
+        })
+        .collect();
+    // A Gaussian pulls every point toward its centre of curvature, so the ring comes
+    // back *smaller* — 12% of the area on a five-pixel-wide band at the default sigma,
+    // and that area is what the size column and the exported µm² report. Scale it back
+    // about its centroid: the shape is what was asked to change, the size was not.
+    let (a0, a1) = (area2(ring).abs(), area2(&out).abs());
+    if a1 <= 1e-6 {
+        return out;
+    }
+    let k = (a0 / a1).sqrt();
+    let c = out.iter().fold(egui::Vec2::ZERO, |s, p| s + p.to_vec2()) / m as f32;
+    out.iter().map(|p| (c + (*p - c.to_pos2()) * k).to_pos2()).collect()
+}
+
 /// One Chaikin pass: every segment gives up its ends at a quarter and three quarters,
 /// which rounds the corners off without pulling the curve away from them. The two
 /// endpoints stay exactly where they were drawn.
@@ -2112,7 +2181,8 @@ impl Doc {
         // of this grid — the level's voxel, times the z stride where the grid is strided.
         // Dividing by the level's downsample factor instead left µm pretending to be
         // grid units, a voxel size out.
-        let eps = self.smooth / (img.voxel(v.roi.level)[2 - u] * stride(u) as f32).max(1e-6);
+        let per_grid = (img.voxel(v.roi.level)[2 - u] * stride(u) as f32).max(1e-6);
+        let (eps, sig) = (self.smooth / per_grid, self.wand_smooth / per_grid);
         for s in starts {
             // ponytail: 64 regions a click, each with its own mask. Plenty for a field
             // of cells; label the components in one pass if that ever stops being true.
@@ -2127,7 +2197,9 @@ impl Doc {
             let Some(top) = comp.iter().position(|&b| b) else {
                 continue;
             };
-            let ring = thin(trace(&comp, bw, bh, top), eps);
+            // blur the raw staircase and thin what comes back: `thin` then sees a
+            // smooth curve, and `ear_clip` still gets a short ring
+            let ring = thin(blur_ring(&trace(&comp, bw, bh, top), sig), eps);
             out.push(
                 ring.iter()
                     .map(|q| {
@@ -3189,6 +3261,22 @@ impl App {
                     "How far the finished stroke may stray from the samples, in \
                          the image's own units: thinned out, then rounded off. \
                          0 keeps every sample.",
+                );
+            });
+        }
+        if d.tool == Some(Kind::Wand) {
+            ui.horizontal(|ui| {
+                ui.label("smoothing");
+                ui.spacing_mut().slider_width = (ui.available_width() - 70.0).max(60.0);
+                let vox = e[0] / dims[0].max(1) as f32;
+                ui.add(
+                    egui::Slider::new(&mut d.wand_smooth, 0.0..=20.0 * vox)
+                        .suffix(format!(" {unit}"))
+                        .max_decimals(3),
+                )
+                .on_hover_text(
+                    "How far the traced outline is rounded off, in the image's own \
+                         units. 0 follows the pixel edges exactly.",
                 );
             });
         }
@@ -4603,6 +4691,54 @@ mod tests {
         // overview, which is what made a zoomed-in selection blocky.
         assert!(simplify(&ring, 2.0).len() < 3, "RDP alone loses the square");
         assert_eq!(thin(ring.clone(), 2.0), ring, "thinning keeps it");
+        assert_eq!(blur_ring(&ring, 2.0), ring, "and has nothing to round off");
+    }
+
+    /// The wand's own smoothing. RDP only ever drops vertices, so a traced staircase
+    /// thins into a coarser staircase; the Gaussian is what moves the corners.
+    #[test]
+    fn wand_smoothing_rounds_the_staircase_it_traced() {
+        let (w, h) = (24, 24);
+        let outline = |f: &dyn Fn(i64, i64) -> bool| {
+            let hit: Vec<bool> = (0..w * h).map(|i| f((i % w) as i64, (i / w) as i64)).collect();
+            let s = hit.iter().position(|&b| b).unwrap();
+            let mut comp = vec![false; w * h];
+            fill_from(&hit, w, h, s, &mut comp);
+            trace(&comp, w, h, comp.iter().position(|&b| b).unwrap())
+        };
+        let len = |p: &[egui::Pos2]| -> f32 {
+            (0..p.len()).map(|i| (p[(i + 1) % p.len()] - p[i]).length()).sum()
+        };
+
+        // a disc, which is what a cell looks like: its outline is a staircase all the
+        // way round, where one along a diagonal is a staircase RDP alone can flatten
+        let ring = outline(&|x, y| (x - 12).pow(2) + (y - 12).pow(2) <= 64);
+        assert_eq!(blur_ring(&ring, 0.0), ring, "the slider's 0 is a no-op");
+        let soft = blur_ring(&ring, 2.0);
+        // a traced disc is 4*2R of axis-aligned steps against pi*2R for the circle it
+        // approximates, so perimeter is what "blocky" means here and it has to come down
+        assert!(
+            len(&soft) < 0.85 * len(&ring),
+            "the staircase is still there: {} -> {}",
+            len(&ring),
+            len(&soft)
+        );
+        // rounded off, not wandered away from
+        assert!(
+            soft.iter().all(|q| ring.iter().any(|r| (*q - *r).length() < 4.0)),
+            "the smoothed ring left the region it traced"
+        );
+
+        // the worst case for shrinkage: a five-pixel-wide band, where a plain Gaussian
+        // took 12% of the area the size column reports
+        let band = outline(&|x, y| (x - y).abs() <= 2 && (4..20).contains(&x));
+        let (a0, a1) = (area2(&band).abs(), area2(&blur_ring(&band, 2.0)).abs());
+        assert!(
+            (a1 - a0).abs() / a0 < 1e-3,
+            "the area is restored, not eaten: {} -> {}",
+            a0 / 2.0,
+            a1 / 2.0
+        );
     }
 
     /// A region that touches itself only diagonally is walked through the same corner

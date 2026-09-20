@@ -445,6 +445,23 @@ Two pieces of geometry, both with a reason not to be the obvious thing:
   rendering bug rather than a geometry one. `trace` nudges each visit a quarter pixel
   into the pixel it is hugging, which separates them and is invisible on screen.
   `app::a_diagonal_pinch_still_triangulates` is the guard.
+* **`blur_ring` is the only thing that moves a vertex.** RDP drops points, it never
+  relocates them, so thinning a staircase gives a coarser staircase and a traced cell
+  stays blocky. `Doc::wand_smooth` — its own slider beside the wand, in the image's own
+  units like `Doc::smooth`, two voxels by default — is the sigma of a Gaussian
+  convolved round the ring before `thin` runs. It **resamples the ring at one grid unit
+  first**, because `trace` emits a vertex per *corner*: the spacing runs from one unit
+  along a staircase to the whole length of a straight edge, and convolving that
+  directly weighs an edge's two endpoints as heavily as every step of the stairs, which
+  drags the straight parts off their pixels and barely touches the blocky ones.
+  Resampling is what makes the slider a length. Blur first, thin after, so `ear_clip`
+  still gets a short ring.
+* **A Gaussian shrinks what it smooths**, toward the centre of curvature — 12% of the
+  area on a five-pixel-wide band at the default sigma, and that area is the number the
+  size column and the exported µm² report. `blur_ring` scales the result about its
+  centroid back to the traced area, which is exact on the quantity that is measured and
+  approximate elsewhere (Taubin's λ|μ if the *shape* of a thin region ever matters).
+  Rings under 8 samples are returned untouched — a one-voxel click is its square.
 
 `ear_clip` now **always consumes the whole polygon**, which is the general form of that
 bug: it is handed outlines nobody checked — a stroke closed across itself, a pasted
@@ -726,6 +743,7 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | `app::sorting_the_table_does_not_renumber_the_marks` | the table sorts an index vec, so `export`'s ids survive a sort by size |
 | `app::annotations_land_where_they_were_drawn` | plane visibility and the fade distance with the `2 - axis` trap in them, the hit test picking a vertex over an edge and a fill over neither, and ear clipping covering a concave polygon exactly once |
 | `app::ear_clipping_finishes_whatever_it_is_given` | a duplicated vertex, a self-crossing bowtie, two points, four identical points and four collinear ones all terminate and consume the whole polygon |
+| `app::wand_smoothing_rounds_the_staircase_it_traced` | a traced disc's perimeter comes down (a staircase is 4·2R against the circle's π·2R), the smoothed ring stays near the one it came from, sigma 0 is a no-op, and the area survives on a five-pixel band where a plain Gaussian ate 12% of it |
 | `app::a_diagonal_pinch_still_triangulates` | a region touching itself diagonally comes back with no repeated vertex, so `ear_clip` covers it in `n-2` triangles instead of giving up and filling a wedge |
 | `app::wand_traces_the_region_it_filled` | the traced outline encloses exactly the pixels the fill took — area, and every pixel centre on the right side of it — over a concave region, a single pixel, and a diagonal touch that must stay two regions — and that `thin` keeps the single pixel's square where plain RDP loses it |
 | `app::annotations_round_trip_through_json` | an exported table reads back as the same annotations, in the same planes and colours, and its micron columns follow the voxel size — nulls when the store declares no unit |
