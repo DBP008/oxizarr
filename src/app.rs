@@ -889,8 +889,15 @@ impl Doc {
         let (_, un0) = plane_map(rect, axis, off0, scale, self.cross[axis]);
 
         // annotations claim the drag first: with a tool live, or a annotation under the
-        // cursor, a drag is drawing, not panning
-        let took = self.ann_input(&resp, rect, axis, off0, scale);
+        // cursor, a drag is drawing, not panning — unless Space is held, which is the
+        // way back to the view without putting the tool down. Held, not pressed: it is
+        // a modifier for the drag, so `keys` leaves playback alone while a tool is live
+        // and a drag already in flight keeps whatever it started as.
+        let hand = ui.input(|i| i.key_down(egui::Key::Space));
+        if hand && resp.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+        }
+        let took = !hand && self.ann_input(&resp, rect, axis, off0, scale);
         if resp.drag_started() && !self.drag.on_ann() {
             let near = resp.interact_pointer_pos().is_some_and(|p| {
                 let q = un0(p);
@@ -3034,12 +3041,13 @@ impl App {
     /// The keyboard vocabulary, in a window like Dev's. Everything here is also in
     /// `App::keys` — if the two disagree, `keys` is the one that is right.
     fn help_panel(&mut self, ctx: &egui::Context) {
-        const KEYS: [(&str, &str); 22] = [
+        const KEYS: [(&str, &str); 23] = [
             ("Shift + wheel", "z, one plane at a time"),
             ("Ctrl / Alt + wheel", "t, one timepoint at a time"),
             ("↑  .  /  ↓  ,", "z one plane forward / back"),
             ("→  /  ←", "t one frame forward / back"),
             ("Space", "play / pause the timelapse"),
+            ("Space + drag", "pan without putting the annotation tool down"),
             ("1  2  3", "2D / Ortho / 3D"),
             ("F", "fit: pan, zoom and camera back to default"),
             ("Tab", "show or hide the sidebar"),
@@ -3779,6 +3787,11 @@ impl App {
         if let Some(m) = mode {
             self.set_mode(m);
         }
+        // Space is the pan override on the canvas while an annotation tool is live
+        // (see `Doc::slice`), so it cannot also be playback then.
+        let hand = self
+            .mode_target()
+            .is_some_and(|i| self.docs[i].tool.is_some());
         let Some(d) = self.docs.get_mut(self.active) else {
             return;
         };
@@ -3788,7 +3801,7 @@ impl App {
         if dt != 0 {
             d.nudge_t(dt);
         }
-        if space {
+        if space && !hand {
             d.playing = !d.playing;
         }
         if fit {

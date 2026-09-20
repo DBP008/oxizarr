@@ -547,7 +547,7 @@ second press parks the focus in the text field and the whole keyboard goes quiet
 | `Ctrl`/`Alt`+wheel | t ∓1 |
 | `↑` `.` / `↓` `,` | z ∓1 |
 | `→` `←` | t ∓1 |
-| `Space` | playback |
+| `Space` | playback — or, with an annotation tool live, hold it to pan |
 | `1` `2` `3` | 2D / Ortho / 3D |
 | `F`, double-click | fit (`Doc::fit`: views and camera back to default) |
 | `Tab` | sidebar |
@@ -558,6 +558,13 @@ second press parks the focus in the text field and the whole keyboard goes quiet
 | `Shift` / `Alt` + drag | square a shape off / grow it from its centre |
 | wand: drag / `Shift` | widen the tolerance / take every matching region in view |
 | right-click | menu for the annotation under the cursor |
+
+**Space is the pan override.** With a tool live every drag on the canvas is drawing,
+so there is no way back to the view without putting the tool down — holding Space is
+that way (`Doc::slice` skips `ann_input` while it is held, and the drag falls through
+to the pan branch it always had). Held, not pressed, because it modifies the drag: a
+drag already in flight keeps whatever it started as, and `keys` leaves playback alone
+while a tool is live, or the pan would play the timelapse under it.
 
 z and t both go through `Doc::nudge_z` / `nudge_t`, which move level-0 indices; the
 reload is `stream`'s existing `base_due` debounce, so a scrub does not chase itself.
