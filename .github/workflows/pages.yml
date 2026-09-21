@@ -1,10 +1,15 @@
 name: pages
-on: { push: { branches: [main] } }
-permissions: { contents: read, pages: write, id-token: write }
+on:
+  push: { branches: [main] }
+  workflow_dispatch:
+permissions: { contents: read, pages: write, id-token: write, actions: write }
+concurrency: { group: pages, cancel-in-progress: false }
 jobs:
   deploy:
     runs-on: ubuntu-latest
-    environment: github-pages
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
       - run: rustup target add wasm32-unknown-unknown
@@ -17,8 +22,13 @@ jobs:
           key: cargo-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-
       - run: curl -fsSL https://github.com/trunk-rs/trunk/releases/latest/download/trunk-x86_64-unknown-linux-gnu.tar.gz | sudo tar -xz -C /usr/local/bin trunk
-      - run: sudo apt-get install -y --no-install-recommends clang lld
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends clang lld
       - run: trunk build --release --features libzstd --public-url /${{ github.event.repository.name }}/
+      - uses: geekyeggo/delete-artifact@v5
+        with:
+          name: github-pages
+          failOnError: false
       - uses: actions/upload-pages-artifact@v3
         with: { path: dist }
-      - uses: actions/deploy-pages@v4
+      - id: deployment
+        uses: actions/deploy-pages@v4
