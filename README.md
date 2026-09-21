@@ -4,9 +4,14 @@ A multi-channel viewer for OME-NGFF / OME-Zarr images that runs entirely in your
 browser. Nothing is uploaded and no server is involved: the page fetches the chunks it
 needs directly from wherever the data lives, and draws them on the GPU.
 
+**[Try it →](https://dbp008.github.io/oxizarr/)** — no install, no upload.
+
 ![screenshot](assets/screenshot.png)
 
 ## 🚀 Getting started
+
+The [live demo](https://dbp008.github.io/oxizarr/) is the whole viewer; to build it
+yourself:
 
 ```sh
 cargo install trunk        # once

@@ -825,11 +825,16 @@ impl Doc {
         let (w, h) = (e[2 - ha], e[2 - va]);
         let (rw, rh) = (rect.width(), rect.height());
         let ortho = self.mode == Mode::Ortho;
-        if resp.hovered() {
+        let pinched = pinch(ui, rect);
+        if resp.hovered() || pinched.is_some() {
             let (d, mods) = ui.input(|i| (i.smooth_scroll_delta, i.modifiers));
             // the OS turns shift+wheel into horizontal scroll on some platforms, so
-            // take whichever axis actually moved
-            let sc = if mods.shift { d.x + d.y } else { d.y };
+            // take whichever axis actually moved. A pinch has no modifiers: it is
+            // always a zoom, never a scrub.
+            let (sc, mods) = pinched.map_or(
+                (if mods.shift { d.x + d.y } else { d.y }, mods),
+                |(sc, _)| (sc, egui::Modifiers::NONE),
+            );
             // wheel with a modifier scrubs the stack instead of zooming: z and t are
             // the two things you move constantly, and the sliders are in the sidebar
             if sc != 0.0 && (mods.shift || mods.ctrl || mods.alt || mods.command) {
@@ -844,8 +849,8 @@ impl Doc {
                 touched = true;
                 let old = self.views[axis].zoom;
                 let new = (old * (sc * 0.002).exp()).clamp(1.0, 500.0);
-                // keep whatever is under the cursor under the cursor
-                if let Some(p) = resp.hover_pos() {
+                // keep whatever is under the cursor (or the pinch) under it
+                if let Some(p) = pinched.map(|(_, p)| p).or(resp.hover_pos()) {
                     let f = [
                         (p.x - rect.left()) / rw - 0.5,
                         (p.y - rect.top()) / rh - 0.5,
@@ -1021,8 +1026,11 @@ impl Doc {
         if resp.double_clicked() {
             self.fit();
         }
-        if resp.hovered() {
+        let pinched = pinch(ui, rect);
+        if resp.hovered() || pinched.is_some() {
             let (sc, mods) = ui.input(|i| (i.smooth_scroll_delta.y, i.modifiers));
+            // a pinch carries no modifiers, so it never scrubs
+            let sc = pinched.map_or(sc, |(sc, _)| sc);
             if sc != 0.0 && (mods.ctrl || mods.alt || mods.command) {
                 touched = true;
                 self.nudge_t(if sc > 0.0 { 1 } else { -1 });
@@ -1448,6 +1456,16 @@ fn shift(views: &mut [View; 3], ortho: bool, axis: usize, dh: f32, dv: f32) {
         v.c[0] += dw[h];
         v.c[1] += dw[t];
     }
+}
+
+/// A pinch on a touchscreen, as a wheel delta. egui reports a multi-touch gesture
+/// globally, so the panel under its centre claims it; both zoom paths apply
+/// `exp(sc * 0.002)`, so a pinch is just a scroll in log space and needs no second
+/// code path.
+fn pinch(ui: &egui::Ui, rect: egui::Rect) -> Option<(f32, egui::Pos2)> {
+    let t = ui.input(|i| i.multi_touch())?;
+    rect.contains(t.center_pos)
+        .then(|| (t.zoom_delta.ln() / 0.002, t.center_pos))
 }
 
 fn in_plane(axis: usize) -> (usize, usize) {
@@ -3160,7 +3178,7 @@ impl App {
             ("1  2  3", "2D / Ortho / 3D"),
             ("F", "fit: pan, zoom and camera back to default"),
             ("Tab", "show or hide the sidebar"),
-            ("wheel", "zoom, around the cursor"),
+            ("wheel / pinch", "zoom, around the cursor or the gesture"),
             ("drag", "pan — or orbit in 3D, or the crosshair in Ortho"),
             ("click / double-click", "set the crosshair / fit"),
             (

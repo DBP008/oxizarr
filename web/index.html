@@ -7,7 +7,7 @@
 <link data-trunk rel="rust" href="../Cargo.toml" data-wasm-opt="4" />
 <style>
   html, body { margin: 0; height: 100%; overflow: hidden; background: #101418; }
-  canvas { width: 100%; height: 100%; display: block; }
+  canvas { width: 100%; height: 100%; display: block; touch-action: none; }
   /* Removed by main.rs the moment eframe has a surface — never on a timer, or a
      slow wasm fetch leaves a black page and a fast one hides a painted canvas. */
   #boot { position: absolute; inset: 0; display: grid; place-items: center; gap: 14px;

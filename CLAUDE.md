@@ -581,6 +581,7 @@ second press parks the focus in the text field and the whole keyboard goes quiet
 
 | key | action |
 | --- | --- |
+| pinch (touch) | zoom, around the gesture |
 | `Shift`+wheel | z ∓1 on the canvas (the OS may report it as horizontal scroll, so both axes are summed) |
 | `Ctrl`/`Alt`+wheel | t ∓1 |
 | `↑` `.` / `↓` `,` | z ∓1 |
