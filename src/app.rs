@@ -1061,7 +1061,7 @@ impl Doc {
         ui.painter().text(
             rect.left_top() + Vec2::new(8.0, 6.0),
             egui::Align2::LEFT_TOP,
-            &format!("3D {} — drag to orbit, scroll to zoom", RAYS[self.ray]),
+            format!("3D {} — drag to orbit, scroll to zoom", RAYS[self.ray]),
             egui::FontId::monospace(12.0),
             Color32::from_gray(190),
         );
@@ -1661,7 +1661,9 @@ fn ear_clip(p: &[egui::Pos2]) -> Vec<[u32; 3]> {
         // Failing even that every corner is reflex, which only a winding this function
         // got wrong can produce: clip corner 0 to keep making progress. Each arm
         // removes exactly one vertex, so this always terminates in n-2 triangles.
-        let i = (0..m).find(|&i| ear(i)).or_else(|| (0..m).find(|&i| convex(i)));
+        let i = (0..m)
+            .find(|&i| ear(i))
+            .or_else(|| (0..m).find(|&i| convex(i)));
         let i = i.unwrap_or(0);
         let (a, b, c) = (idx[(i + m - 1) % m], idx[i], idx[(i + 1) % m]);
         out.push([a, b, c]);
@@ -1716,7 +1718,11 @@ fn simplify(p: &[egui::Pos2], eps: f32) -> Vec<egui::Pos2> {
 /// a ring that is the common case, not the corner one.
 fn thin(ring: Vec<egui::Pos2>, eps: f32) -> Vec<egui::Pos2> {
     let out = simplify(&ring, eps);
-    if out.len() < 3 { ring } else { out }
+    if out.len() < 3 {
+        ring
+    } else {
+        out
+    }
 }
 
 /// A closed ring resampled at one grid unit and blurred with a Gaussian of `sigma`,
@@ -1738,7 +1744,9 @@ fn blur_ring(ring: &[egui::Pos2], sigma: f32) -> Vec<egui::Pos2> {
     }
     let n = ring.len();
     // arc length round the closed ring, the last -> first segment included
-    let seg: Vec<f32> = (0..n).map(|i| (ring[(i + 1) % n] - ring[i]).length()).collect();
+    let seg: Vec<f32> = (0..n)
+        .map(|i| (ring[(i + 1) % n] - ring[i]).length())
+        .collect();
     let perim: f32 = seg.iter().sum();
     let m = perim.round() as usize;
     if m < 8 {
@@ -1757,7 +1765,9 @@ fn blur_ring(ring: &[egui::Pos2], sigma: f32) -> Vec<egui::Pos2> {
         pts.push(ring[at] + (ring[(at + 1) % n] - ring[at]) * t);
     }
     let r = ((3.0 * sigma).ceil() as usize).clamp(1, m / 2 - 1);
-    let w: Vec<f32> = (0..=r).map(|k| (-((k * k) as f32) / (2.0 * sigma * sigma)).exp()).collect();
+    let w: Vec<f32> = (0..=r)
+        .map(|k| (-((k * k) as f32) / (2.0 * sigma * sigma)).exp())
+        .collect();
     let sum: f32 = w[0] + 2.0 * w[1..].iter().sum::<f32>();
     let out: Vec<egui::Pos2> = (0..m)
         .map(|i| {
@@ -1778,7 +1788,9 @@ fn blur_ring(ring: &[egui::Pos2], sigma: f32) -> Vec<egui::Pos2> {
     }
     let k = (a0 / a1).sqrt();
     let c = out.iter().fold(egui::Vec2::ZERO, |s, p| s + p.to_vec2()) / m as f32;
-    out.iter().map(|p| (c + (*p - c.to_pos2()) * k).to_pos2()).collect()
+    out.iter()
+        .map(|p| (c + (*p - c.to_pos2()) * k).to_pos2())
+        .collect()
 }
 
 /// One Chaikin pass: every segment gives up its ends at a quarter and three quarters,
@@ -1904,7 +1916,11 @@ fn fill_from(hit: &[bool], w: usize, h: usize, s: usize, out: &mut [bool]) {
 /// with the region on its right — the invariant every turn below preserves.
 fn trace(mask: &[bool], w: usize, h: usize, start: usize) -> Vec<egui::Pos2> {
     let at = |x: i64, y: i64| {
-        x >= 0 && y >= 0 && (x as usize) < w && (y as usize) < h && mask[y as usize * w + x as usize]
+        x >= 0
+            && y >= 0
+            && (x as usize) < w
+            && (y as usize) < h
+            && mask[y as usize * w + x as usize]
     };
     let (mut cx, mut cy) = ((start % w) as i64, (start / w) as i64);
     let (mut dx, mut dy) = (1i64, 0i64);
@@ -1914,8 +1930,14 @@ fn trace(mask: &[bool], w: usize, h: usize, start: usize) -> Vec<egui::Pos2> {
     for _ in 0..8 * w * h + 8 {
         // the two pixels either side of the edge about to be walked, as the midpoint
         // of that edge stepped half a pixel left and right of the direction of travel
-        let l = at((2 * cx + dx + dy).div_euclid(2), (2 * cy + dy - dx).div_euclid(2));
-        let r = at((2 * cx + dx - dy).div_euclid(2), (2 * cy + dy + dx).div_euclid(2));
+        let l = at(
+            (2 * cx + dx + dy).div_euclid(2),
+            (2 * cy + dy - dx).div_euclid(2),
+        );
+        let r = at(
+            (2 * cx + dx - dy).div_euclid(2),
+            (2 * cy + dy + dx).div_euclid(2),
+        );
         if !r || l {
             // nothing to hug on the right: turn right. Filled on both sides: the
             // boundary swings left.
@@ -2114,8 +2136,8 @@ impl Doc {
             .position(|c| c.on)
             .unwrap_or(0)
             .min(v.nc.saturating_sub(1));
-        let lvl = img.dims(v.roi.level); // (x, y, z)
-        // ROI axis order is (x, y, z); view order is its reverse
+        // ROI axis order, which `dims` shares, is (x, y, z); view order is its reverse
+        let lvl = img.dims(v.roi.level);
         let (ha, va) = in_plane(axis);
         let (u, wx, f) = (2 - ha, 2 - va, 2 - axis);
         // a ROI axis' local extent and stride: only z is ever sampled sparsely
@@ -3131,7 +3153,10 @@ impl App {
             ("↑  .  /  ↓  ,", "z one plane forward / back"),
             ("→  /  ←", "t one frame forward / back"),
             ("Space", "play / pause the timelapse"),
-            ("Space + drag", "pan without putting the annotation tool down"),
+            (
+                "Space + drag",
+                "pan without putting the annotation tool down",
+            ),
             ("1  2  3", "2D / Ortho / 3D"),
             ("F", "fit: pan, zoom and camera back to default"),
             ("Tab", "show or hide the sidebar"),
@@ -4657,14 +4682,17 @@ mod tests {
         // 6x6, a concave L with a hole-free notch and a pixel touching only at a corner
         let g = [
             "......", //
-            ".###..",
-            ".#....",
-            ".###..",
-            "....#.",
-            "......",
+            ".###..", //
+            ".#....", //
+            ".###..", //
+            "....#.", //
+            "......", //
         ];
         let (w, h) = (6, 6);
-        let hit: Vec<bool> = g.iter().flat_map(|r| r.bytes().map(|b| b == b'#')).collect();
+        let hit: Vec<bool> = g
+            .iter()
+            .flat_map(|r| r.bytes().map(|b| b == b'#'))
+            .collect();
         assert_eq!(hit.len(), w * h);
 
         let mut comp = vec![false; w * h];
@@ -4712,14 +4740,18 @@ mod tests {
     fn wand_smoothing_rounds_the_staircase_it_traced() {
         let (w, h) = (24, 24);
         let outline = |f: &dyn Fn(i64, i64) -> bool| {
-            let hit: Vec<bool> = (0..w * h).map(|i| f((i % w) as i64, (i / w) as i64)).collect();
+            let hit: Vec<bool> = (0..w * h)
+                .map(|i| f((i % w) as i64, (i / w) as i64))
+                .collect();
             let s = hit.iter().position(|&b| b).unwrap();
             let mut comp = vec![false; w * h];
             fill_from(&hit, w, h, s, &mut comp);
             trace(&comp, w, h, comp.iter().position(|&b| b).unwrap())
         };
         let len = |p: &[egui::Pos2]| -> f32 {
-            (0..p.len()).map(|i| (p[(i + 1) % p.len()] - p[i]).length()).sum()
+            (0..p.len())
+                .map(|i| (p[(i + 1) % p.len()] - p[i]).length())
+                .sum()
         };
 
         // a disc, which is what a cell looks like: its outline is a staircase all the
@@ -4737,7 +4769,8 @@ mod tests {
         );
         // rounded off, not wandered away from
         assert!(
-            soft.iter().all(|q| ring.iter().any(|r| (*q - *r).length() < 4.0)),
+            soft.iter()
+                .all(|q| ring.iter().any(|r| (*q - *r).length() < 4.0)),
             "the smoothed ring left the region it traced"
         );
 
@@ -4763,14 +4796,17 @@ mod tests {
         // a C bent round until its two ends meet at one corner, diagonally
         let g = [
             "......", //
-            "##....",
-            "#.#...",
-            "###...",
-            "......",
-            "......",
+            "##....", //
+            "#.#...", //
+            "###...", //
+            "......", //
+            "......", //
         ];
         let (w, h) = (6, 6);
-        let hit: Vec<bool> = g.iter().flat_map(|r| r.bytes().map(|b| b == b'#')).collect();
+        let hit: Vec<bool> = g
+            .iter()
+            .flat_map(|r| r.bytes().map(|b| b == b'#'))
+            .collect();
         let s = hit.iter().position(|&b| b).unwrap();
         let mut comp = vec![false; w * h];
         fill_from(&hit, w, h, s, &mut comp);
@@ -4802,7 +4838,6 @@ mod tests {
             area2(&ring).abs() / 2.0
         );
     }
-
 
     /// `ear_clip` is handed outlines nobody checked — a stroke closed across itself, a
     /// pasted table, a traced region. Whatever it gets, it has to consume the whole
