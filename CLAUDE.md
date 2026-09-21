@@ -146,9 +146,9 @@ concurrency. Reading whole objects instead, to save the index round trip, is wor
 
 ### The overview is a box, not the whole level
 
-A pyramid level does not have to downsample z, and often does not: `idr0066` keeps all
-1937 planes at every level, so its *coarsest* level is 194 stored objects and ~250 MB of
-inflation — five seconds before anything appears, for a 2D view that shows one plane of
+The same fact that drives the section above — a level need not downsample z, and
+`idr0066` does not — makes its *coarsest* level 194 stored objects and ~250 MB of
+inflation: five seconds before anything appears, for a 2D view that shows one plane of
 it. `Doc::base_roi()` therefore loads only the z slab in view when the mode is 2D, one
 `grain()` chunk deep, and the whole level in Ortho and 3D, which genuinely need every
 plane — strided, there, by the same `Doc::zstep` rule. Scrubbing z inside a chunk costs
@@ -266,7 +266,7 @@ times a real IDR store cold, warm (u8 path) and zoomed. On `idr0062A/6001240_lab
 ~1.6 s is zstd**. Everything else — chunk assembly, the scatter into the volume,
 quantisation — is under 200 ms put together. **Decompression is the loader.**
 
-Three things follow, and they are why the per-voxel work was worth removing first:
+Four things follow, and they are why the per-voxel work was worth removing first:
 
 * **Nothing walks voxels any more.** `Array::place` (plain chunks and inner chunks
   alike) and `Acc::place` both copy *runs* of the fastest axis. Each used to run a rank-length loop per voxel —
@@ -276,12 +276,24 @@ Three things follow, and they are why the per-voxel work was worth removing firs
   inflate all four. That alone is why the zoom case below is 5.8× faster.
 * **One `ruzstd::FrameDecoder` per thread**, reused (`codec::zstd_into`). It allocates
   its window buffers once instead of per block. Worth ~6%, not more — ruzstd simply
-  runs at ~145 MB/s.
-* **`unshuffle` gathers, it does not scatter.** Walking the *output* in order — `elem`
-  sequential read streams, one sequential write — vectorises; the obvious
-  transcription of blosc's forward pass (sequential reads, strided writes) does not,
-  and measured ~2× slower. Only typesize > 1 arrays hit it, which is why no existing
-  test covered it; `codec::unshuffle_inverts_the_shuffle` does now.
+  runs at ~145 MB/s. (`--features libzstd` compiles this path out entirely; see
+  [libzstd, behind a feature](#libzstd-behind-a-feature).)
+* **`unshuffle`'s win is the typesize-2 pair**, not the gather. One
+  `chunks_exact_mut(2)` over the two halves vectorises and runs **~24× the generic
+  loop**, which is stuck on a strided read per byte — and typesize 2 is what the IDR
+  stores ship, so it is the arm that runs. Only typesize > 1 arrays reach any of this,
+  which is why no existing test covered it; `codec::unshuffle_inverts_the_shuffle`
+  does now.
+
+  This bullet used to claim the *generic* arm was the point — that gathering
+  vectorises where scattering (the obvious transcription of blosc's forward pass)
+  does not, for 2× or 4× depending on which copy you read. **That does not
+  reproduce.** Re-measured on rustc 1.97.1, best of 30 over 8/32/64/256 KB blocks at
+  typesize 2, 4 and 8, the scatter is **~1.4× faster** than the generic gather at
+  every size. Neither form vectorises; the gather is kept because it is what the
+  roundtrip test covers and it is off the hot path. Standalone benchmark, not the
+  in-situ `blosc()` path, so the original number may have been a different machine or
+  compiler — but nothing here reproduces it today.
 
 Measured against the commit before this work, same `opt-level`, same machine:
 
@@ -293,10 +305,14 @@ Measured against the commit before this work, same `opt-level`, same machine:
 
 ### libzstd, behind a feature
 
-`--features libzstd` swaps `ruzstd` for the C library in `codec::blosc`. `Trunk.toml`
-turns it on for every `trunk` build, so the web build needs `clang` + `lld`; delete that
-`features` line for the pure-Rust one. On one
-`idr0066` level-4 shard (10 inner chunks, blosc+zstd, typesize 2), best of five:
+`--features libzstd` swaps `ruzstd` for the C library **in `codec::blosc` only**.
+`codec::zstd` — the standalone `zstd` codec, which is what every unsharded v3 store
+without blosc decodes through — is still `ruzstd` either way, so the default web build
+carries *both* decoders and only the blosc path gets the 10×. Gating `codec::zstd` on
+the feature too, and making `ruzstd` an optional dependency, is a four-line change
+nobody has made yet. `Trunk.toml` turns the feature on for every `trunk` build, so the
+web build needs `clang` + `lld`; delete that `features` line for the pure-Rust one. On
+one `idr0066` level-4 shard (10 inner chunks, blosc+zstd, typesize 2), best of five:
 
 | | ruzstd | libzstd |
 | --- | --- | --- |
@@ -418,7 +434,9 @@ is in `Drag::on_ann`, or `slice` takes the drag back for panning halfway through
 The fill is **clamped to the visible box** — a region you cannot see is not one you
 meant to select, and it bounds the per-frame work to pixels on screen.
 
-Two pieces of geometry, both with a reason not to be the obvious thing:
+Seven pieces of geometry, none of them the obvious thing. The first two are the fill
+and the trace; the rest are what it takes to turn a traced staircase into an outline
+worth exporting:
 
 * **`fill_from` is 4-connected, not 8.** With 8 the fill leaks through a diagonal
   touch, and the trace below assumes a component whose boundary is a single loop.
@@ -494,7 +512,7 @@ Three traps, none of them local to the function that trips over them:
   claims it, so every drag variant the annotations own has to be in that one predicate. Miss
   one and the tool half-works: the stroke starts and the view pans.
 * **`App::mode_target()`.** An overlay doc's `slice()` never runs — `App::tiles` filters
-  `overlay_on.is_none()` — so a annotation owned by a label layer could never be drawn or
+  `overlay_on.is_none()` — so an annotation owned by a label layer could never be drawn or
   picked. The keys, the pane and the paste branch all resolve through the host. Route
   one of them off `self.active` again and the tools go quiet the moment someone clicks
   the labels row.
@@ -526,7 +544,7 @@ there rather than a made-up number.
 
 napari puts pixel *centres* on integers, so a normalised coordinate loses a half on the
 way out and gains it back on the way in. The **plane axis is snapped** to its slice and
-the in-plane ones stay fractional: round the plane axis the naive way and a annotation can
+the in-plane ones stay fractional: round the plane axis the naive way and an annotation can
 come back half a voxel out, which is exactly the `on_plane` tolerance — it pastes
 successfully and never draws.
 
@@ -732,7 +750,9 @@ bug documented above, and underflows. Revisit if that is fixed upstream.
 `zstd-sys` compiles and links for `wasm32-unknown-unknown` and the resulting page runs:
 `--features libzstd` was checked in headless chromium against `idr0066` and came out
 pixel-identical to the pure-Rust build in both 2D and Ortho, for +3.4% wasm size
-(6.57 → 6.79 MB). So the argument against a C dependency is a *toolchain* one — anyone
+(6.57 → 6.79 MB, measured *before* the icon font landed — the current build is ~7 MB,
+so the sizes here and under **Icons** are off different baselines and do not add).
+So the argument against a C dependency is a *toolchain* one — anyone
 building this needs clang, and CI would too — not a "wasm cannot do it" one. Treat the
 `zarrs` verdict above the same way: untested since, and worth re-running.
 
@@ -752,6 +772,8 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | `ngff::bad_omero_does_not_poison_the_parse` | a malformed colour must not cost the axes |
 | `ngff::loads_the_sample_dataset` | end-to-end load of a local dataset |
 | `ngff::cached_volume_matches_the_load_it_replaces` | a volume-cache hit equals the load it stands in for, and a different quantisation range does not hit |
+| `ngff::eviction_keeps_what_was_used_last` | going over budget drops the least recently *used* entry, not the least recently inserted — a hit has to bump the tick |
+| `app::percentiles_ignore_the_tail` | the bin → value mapping for auto-contrast: a spike gives back its bin's centre, a tail does not drag the window open, and a single bin still opens to one bin's width |
 | `ngff::roi_matches_the_full_read` | a streamed tile equals the same window of a full read |
 | `ngff::timepoint_picks_its_own_plane` | *(`#[ignore]`d, network)* `t` on a real tczyx store: two timepoints differ, and a tile matches the full read at that `t` |
 | `app::smoothing_keeps_the_stroke_it_was_given` | RDP keeps the ends and never strays past its tolerance, Chaikin rounds the corner without moving the ends, and zero is a no-op |
@@ -808,9 +830,33 @@ failures. Build to a private `--dist` directory instead of fighting it.
 
 ## Ceilings
 
-Marked with `ponytail:` in the source where they sit:
+Most of these carry a `ponytail:` comment in the source where they sit, so `grep -rn
+"ponytail:" src/` is the version that cannot go stale. This section adds the two design
+limits that have no single line to hang a comment on, and the one refusal that is a
+decision rather than a shortcut.
 
-* Cache eviction sorts every key on overflow instead of keeping an intrusive list.
+Each `ponytail:` in the source, in one line (`wand_in` carries two):
+
+| where | ceiling |
+| --- | --- |
+| `ngff.rs` `Lru::insert` | eviction sorts every key on overflow instead of keeping an intrusive list |
+| `ngff.rs` `fetch_chunk` | fixed 64 KB bridge between inner-chunk spans; tune it if the Dev panel shows request storms |
+| `codec.rs` `bitunshuffle` | scalar bit loop, ~2 ms per 256 KB chunk |
+| `shader.wgsl` | the isosurface field is `textureLoad`, so the surface and its normals are nearest-sampled |
+| `app.rs` `Doc::on_base` | the locked range is whole-volume, not per-channel |
+| `app.rs` `ear_clip` | O(n²), no hole support — a traced region runs to hundreds of vertices |
+| `app.rs` `blur_ring` | one Gaussian pass plus an area-restoring scale, not Taubin's λ\|μ |
+| `app.rs` `Doc::wand_in` | the flood is clamped to the visible box, and takes at most 64 regions a click |
+| `app.rs` `FADE` | the ghost depth either side of the slice is fixed, not a setting |
+
+And the two with no line of their own:
+
+* *(no marker)* Zarr v2 filters and blosclz are not implemented; 3D composite has no
+  lighting.
+* *(no marker)* The coarsest pyramid level must fit in one 3D texture.
+
+The big one, which is a deliberate refusal rather than a shortcut:
+
 * **Decompression is single-threaded and is ~85% of a load.** `ruzstd` runs at about
   145 MB/s; libzstd does ~10× that, and is now one `--features libzstd` away, but it
   needs a C toolchain, which is the whole reason for
@@ -822,7 +868,3 @@ Marked with `ponytail:` in the source where they sit:
   point is pasting arbitrary URLs, that is a functional regression traded for speed.
   Deliberately not taken. Revisit if a pure-Rust zstd gets fast, or if the deployment
   is ever a known-good origin.
-* `bitunshuffle` is a scalar bit loop, ~2 ms per 256 KB chunk.
-* Zarr v2 filters and blosclz are not implemented; 3D composite has no lighting, and
-  the isosurface is nearest-sampled (see the `ponytail:` note in `shader.wgsl`).
-* The coarsest pyramid level must fit in one 3D texture.

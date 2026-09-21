@@ -63,7 +63,7 @@ enum Drag {
     None,
     Pan,
     Cross,
-    /// A annotation being drawn, moved (`None`) or edited at one vertex (`Some(k)`).
+    /// An annotation being drawn, moved (`None`) or edited at one vertex (`Some(k)`).
     Ann(usize, Option<usize>),
     /// A pencil stroke, collecting points for as long as the button is down.
     Pencil(usize),
@@ -892,10 +892,10 @@ impl Doc {
         let v = self.views[axis];
         let off0 = [v.c[0] - scale[0] / 2.0, v.c[1] - scale[1] / 2.0];
         // screen -> normalised (z, y, x) through the same mapping the annotations use:
-        // a second copy of it here is how a annotation stops sitting where it was drawn
+        // a second copy of it here is how an annotation stops sitting where it was drawn
         let (_, un0) = plane_map(rect, axis, off0, scale, self.cross[axis]);
 
-        // annotations claim the drag first: with a tool live, or a annotation under the
+        // annotations claim the drag first: with a tool live, or an annotation under the
         // cursor, a drag is drawing, not panning — unless Space is held, which is the
         // way back to the view without putting the tool down. Held, not pressed: it is
         // a modifier for the drag, so `keys` leaves playback alone while a tool is live
@@ -1480,7 +1480,7 @@ enum Kind {
     /// A stroke dragged freehand. It *is* a path — that is what it exports as — and
     /// only the way it is drawn differs.
     Pencil,
-    /// The magic wand. A tool, never a annotation: what it commits is a `Polygon`, so
+    /// The magic wand. A tool, never an annotation: what it commits is a `Polygon`, so
     /// no `Ann` ever carries this kind and the arms that answer for it below are only
     /// there to keep the matches exhaustive.
     Wand,
@@ -1493,7 +1493,7 @@ const TOOLS: [(Option<Kind>, &str, &str); 9] = [
     (
         None,
         ico::CURSOR,
-        "select — drag a annotation to move it, a handle to reshape it",
+        "select — drag an annotation to move it, a handle to reshape it",
     ),
     (Some(Kind::Point), ico::MAP_PIN, "point — click to place"),
     (
@@ -1558,7 +1558,7 @@ impl Kind {
     }
 }
 
-/// A annotation on one image, lying in one slice plane. Vertices are normalised, view
+/// An annotation on one image, lying in one slice plane. Vertices are normalised, view
 /// order (z, y, x) — the same order as `Doc::cross`, so the plane axes index it
 /// directly. `axis` is the plane it was drawn on; `v[i][axis]` is that plane.
 #[derive(Clone, PartialEq)]
@@ -1810,9 +1810,9 @@ fn bbox(p: &[egui::Pos2]) -> egui::Rect {
     egui::Rect::from_two_pos(p[0], p[p.len() - 1])
 }
 
-/// Length or area of a annotation in physical units. This is what makes a shape worth more
+/// Length or area of an annotation in physical units. This is what makes a shape worth more
 /// than a screenshot. `e` is the level-0 extent, in (x, y, z) order.
-/// How big a annotation is: the length of a line or path, the area of a region, and
+/// How big an annotation is: the length of a line or path, the area of a region, and
 /// `None` for a point, which is neither. In `unit`s, and `true` means it is a length.
 fn size_of(a: &Ann, e: [f32; 3]) -> Option<(f64, bool)> {
     let (ha, va) = in_plane(a.axis);
@@ -1952,7 +1952,7 @@ fn trace(mask: &[bool], w: usize, h: usize, start: usize) -> Vec<egui::Pos2> {
 
 /// The two-way mapping between a vertex and the screen for one slice viewport, from
 /// the plane mapping `slice` computed. Both halves of the annotations layer need it, and a
-/// vertex that maps one way in `ann_input` and another in `ann_draw` is a annotation that
+/// vertex that maps one way in `ann_input` and another in `ann_draw` is an annotation that
 /// does not sit where it was drawn.
 fn plane_map(
     rect: egui::Rect,
@@ -2296,7 +2296,7 @@ impl Doc {
         }
 
         // What the cursor is over, every frame — the table reads this too, so hovering
-        // a annotation lights its row. Cleared once a frame in `update`, never here: the
+        // an annotation lights its row. Cleared once a frame in `update`, never here: the
         // other two Ortho panels would wipe what this one found.
         if let Some(h) = resp.hover_pos() {
             // The pane paints before the canvas does, so a value written here lands
@@ -2466,7 +2466,7 @@ impl Doc {
         }
 
         let Some(k) = self.tool else {
-            // select: a plain click picks a annotation, and picks nothing off an empty spot.
+            // select: a plain click picks an annotation, and picks nothing off an empty spot.
             // Without this only a drag could select, which is not where a hand goes.
             if resp.clicked() {
                 self.sel = pick(&self.anns, p, &sp, &on).map(|(i, _)| i);
@@ -2670,7 +2670,7 @@ impl Doc {
 
 /// Annotations as a dataframe: one row per vertex, with both the level-0 pixel index and
 /// the physical position of every dimension. `pd.DataFrame(json.loads(text))`, and
-/// `groupby("id")` gets a annotation back:
+/// `groupby("id")` gets an annotation back:
 ///
 /// ```python
 /// df = pd.DataFrame(json.loads(text))
@@ -2708,7 +2708,7 @@ fn export(anns: &[Ann], dims: [usize; 3], vox: [f32; 3], unit: &str) -> String {
         };
         for (n, q) in a.v.iter().enumerate() {
             // napari puts pixel *centres* on integers, so a normalised coordinate
-            // loses the half. The plane axis is snapped to its slice — a annotation has to
+            // loses the half. The plane axis is snapped to its slice — an annotation has to
             // land on one to be drawn, and coming back half a voxel out would take it
             // off its own plane.
             let px = |view: usize, len: usize| {
@@ -2827,8 +2827,8 @@ fn pick(
         .map(|(i, _)| (i, None))
 }
 
-/// Planes either side of the slice on screen where a annotation is still drawn, faded. A
-/// annotation you cannot see is a annotation you forget you made — but it must not become clutter
+/// Planes either side of the slice on screen where an annotation is still drawn, faded.
+/// An annotation you cannot see is one you forget you made — but it must not become clutter
 /// on a 2000-plane stack either.
 // ponytail: fixed depth. Make it a setting only if someone asks for one.
 const FADE: f32 = 4.0;
@@ -2873,7 +2873,7 @@ fn sort_order(anns: &[Ann], sort: (u8, bool), e: [f32; 3], dims: [usize; 3]) -> 
     order
 }
 
-/// The plane a annotation sits on, as a level-0 index — what the table shows and sorts on.
+/// The plane an annotation sits on, as a level-0 index — what the table shows and sorts on.
 fn plane_of(a: &Ann, dims: [usize; 3]) -> usize {
     (a.v[0][a.axis] * dims[2 - a.axis] as f32) as usize
 }
@@ -2884,7 +2884,7 @@ fn on_plane(a: &Ann, axis: usize, t: usize, cross: f32, dims: [usize; 3]) -> boo
     plane_dist(a, axis, t, cross, dims).is_some_and(|d| d < 0.5)
 }
 
-/// Is a screen point on the body of a annotation? A filled region counts as its inside; a
+/// Is a screen point on the body of an annotation? A filled region counts as its inside; a
 /// line or a path, which have no inside, count as within a few pixels of themselves.
 fn body(kind: Kind, p: &[egui::Pos2], q: egui::Pos2) -> bool {
     match kind {
@@ -3210,7 +3210,7 @@ impl App {
         egui::SidePanel::right("annotations")
             // Fixed, not resizable: the striped table asks for the full width it is
             // given *plus* its scrollbar, so any resizable panel grows by ~10 px the
-            // first time a annotation appears — which slides the whole palette sideways
+            // first time an annotation appears — which slides the whole palette sideways
             // under the cursor. The columns do not resize either, so there is
             // nothing here a drag handle would buy.
             .exact_width(440.0)
@@ -3221,7 +3221,7 @@ impl App {
     fn ann_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         let mut sort = self.ann_sort;
         // annotations belong to the image on screen: a label overlay's viewport never runs,
-        // so a annotation owned by one could never be drawn or picked
+        // so an annotation owned by one could never be drawn or picked
         let target = self.mode_target();
         let img = target.and_then(|i| self.docs[i].img.clone());
 
@@ -4545,7 +4545,7 @@ mod tests {
         Ann::new(kind, v, axis, 0, 0)
     }
 
-    /// The three things a wrong annotation fails silently at: showing a annotation on the
+    /// The three things a wrong annotation fails silently at: showing an annotation on the
     /// wrong plane, picking the wrong thing under the cursor, and a fill that does not
     /// cover the shape it belongs to.
     #[test]
@@ -4563,7 +4563,7 @@ mod tests {
         assert!(!on_plane(&a, 0, 1, 0.500, dims), "another timepoint");
 
         // the distance underneath it is in level-0 planes, which is what decides how
-        // far from the slice a ghost of a annotation is still drawn
+        // far from the slice a ghost of an annotation is still drawn
         let d = |cross| plane_dist(&a, 0, 0, cross, dims);
         assert!(d(0.5).unwrap() < 0.01, "on the slice");
         assert!(
@@ -4904,7 +4904,7 @@ mod tests {
         assert_eq!(
             before,
             export(&anns, dims, vox, "µm"),
-            "sorting moved a annotation"
+            "sorting moved an annotation"
         );
     }
 
@@ -4981,7 +4981,7 @@ mod tests {
             2,
             "the rows sharing an id are one annotation"
         );
-        // a annotation that comes back off its own plane is a annotation that never draws
+        // an annotation that comes back off its own plane is an annotation that never draws
         for (a, b) in src.iter().zip(&back) {
             assert!(
                 on_plane(b, a.axis, a.t, a.v[0][a.axis], dims),

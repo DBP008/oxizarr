@@ -49,9 +49,15 @@ pub fn zlib(src: &[u8]) -> Result<Vec<u8>, String> {
 fn unshuffle(src: &[u8], elem: usize) -> Vec<u8> {
     let n = src.len() / elem;
     let mut out = vec![0u8; src.len()];
-    // Walk the output in order and gather: `elem` sequential read streams and one
-    // sequential write, which vectorises. Scattering into the output instead (the
-    // obvious transcription of the forward pass) does not, and ran 4x slower.
+    // The `elem == 2` pair is what carries this: one `chunks_exact_mut(2)` over two
+    // halves vectorises and runs ~24x the generic loop below, which is stuck on a
+    // strided read per byte. typesize 2 is also what the IDR stores actually ship.
+    //
+    // The generic arm walks the output in order and gathers. That was once justified
+    // here as vectorising where the scatter (the obvious transcription of blosc's
+    // forward pass) does not; re-measured on rustc 1.97 that is not true — a scatter
+    // is ~1.4x *faster* at every block size. It is kept because it is the arm the
+    // roundtrip test covers and it is off the hot path, not because it is quicker.
     if elem == 2 {
         let (lo, hi) = src.split_at(n);
         for ((o, a), b) in out.chunks_exact_mut(2).zip(lo).zip(hi) {
