@@ -1,4 +1,4 @@
-# OME-NGFF viewer
+# 🔬 OME-NGFF viewer
 
 A multi-channel viewer for OME-NGFF / OME-Zarr images that runs entirely in your
 browser. Nothing is uploaded and no server is involved: the page fetches the chunks it
@@ -6,7 +6,7 @@ needs directly from wherever the data lives, and draws them on the GPU.
 
 ![screenshot](assets/screenshot.png)
 
-## Getting started
+## 🚀 Getting started
 
 ```sh
 cargo install trunk        # once
@@ -29,7 +29,7 @@ http://localhost:8080/#https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/60
 There is a desktop build too — `cargo run --release` — where the URL box also accepts a
 plain filesystem path.
 
-## What it can open
+## 📦 What it can open
 
 | | |
 | --- | --- |
@@ -43,21 +43,21 @@ plain filesystem path.
 Every v0.5 dataset in the [IDR OME-NGFF sample catalog](https://idr.github.io/ome-ngff-samples/)
 opens and renders.
 
-## Getting around
+## 🧭 Getting around
 
-### The top bar
+### 🔝 The top bar
 
 `Image` shows and hides the sidebar. Next to it is one button per open image — click one
 to show or hide that image's pane. On the right: **sync views** and **scale bar**.
 
-### Panes
+### 🪟 Panes
 
 Whatever is visible fills the window. One image takes all of it; two split it down the
 middle — side by side in a wide window, stacked in a tall one; more go into a grid, laid
 out as square as the window allows. Click a pane to make it active, and the sidebar
 switches to that image's controls.
 
-### Viewing modes
+### 👁 Viewing modes
 
 Pick per image with **MODE** in the sidebar.
 
@@ -78,7 +78,7 @@ Pick per image with **MODE** in the sidebar.
 
 In Ortho the three panels share one zoom, so they stay in step.
 
-### Channels
+### 🎨 Channels
 
 Each channel has an on/off box, a name in its own colour, a colormap, and a two-handle
 contrast range. Choose **solid** for a single colour (the swatch next to it sets which)
@@ -86,7 +86,7 @@ or one of **gray, viridis, plasma, inferno, magma**. On its own a colormap is dr
 it really is; layered over other channels it fades to black at the low end so it does not
 wash them out. **gamma** applies to the whole image.
 
-### Labels and overlays
+### 🏷 Labels and overlays
 
 If an image has a `labels` group, each mask opens with it and is drawn on top, every id
 in its own colour. Select the label in the sidebar to set its **opacity** or hide it.
@@ -94,18 +94,18 @@ in its own colour. Select the label in the sidebar to set its **opacity** or hid
 The same works for any two images of the same size: pick the host from the dropdown in
 the **Images** list and one is drawn over the other, sharing its pan, zoom and slice.
 
-### Several images at once
+### 🖼 Several images at once
 
 Images of the same size pan and zoom together, so you can compare them side by side.
 Turn that off with **sync views** in the top bar. Everything else — mode, timepoint,
 channel colours, contrast — stays per image.
 
-### Time lapse
+### ⏱ Time lapse
 
 Images with a time axis get a `t` slider and a ▶ button. Brightness is locked to the
 first frame's range, so the sequence does not flicker as you play it.
 
-## Large images
+## 🐘 Large images
 
 You never wait for a whole dataset. The coarsest pyramid level loads first so there is
 always something on screen, and the region you are looking at is fetched at the finest
@@ -116,7 +116,7 @@ In 2D that region is a single plane, so it reaches full resolution even on very 
 images. Orthoslice needs all three axes at once, so it settles on a coarser level until
 you zoom in.
 
-## Limits
+## ⚠️ Limits
 
 * Zarr v2 *filters* (as opposed to compressors) are not implemented.
 * 3D composite has no lighting; isosurface is nearest-sampled, so a noisy image
