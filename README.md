@@ -4,7 +4,7 @@ A multi-channel viewer for OME-NGFF / OME-Zarr images that runs entirely in your
 browser. Nothing is uploaded and no server is involved: the page fetches the chunks it
 needs directly from wherever the data lives, and draws them on the GPU.
 
-![screenshot](docs/screenshot.png)
+![screenshot](assets/screenshot.png)
 
 ## Getting started
 

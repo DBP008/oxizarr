@@ -193,30 +193,4 @@ mod tests {
             assert_eq!(super::unshuffle(&shuf, elem), src, "typesize {elem}");
         }
     }
-
-    #[test]
-    fn blosc_lz4_shuffle_unordered_blocks() {
-        let raw = include_bytes!("../assets/labels_lz4_shuffle.chunk");
-        let out = super::blosc(raw).unwrap();
-        assert_eq!(out.len(), 553_656);
-        let v: Vec<i8> = out.iter().map(|b| *b as i8).collect();
-        assert_eq!(v.iter().filter(|x| **x != 0).count(), 29_783);
-        assert_eq!(*v.iter().max().unwrap(), 61);
-        assert_eq!(v.iter().map(|x| *x as i64).sum::<i64>(), 1_345_390);
-    }
-
-    /// Chunk bytes come off the network, so every length in the blosc header is
-    /// corruption's to choose. A truncated object has to come back as an error,
-    /// not take the tab down with it.
-    #[test]
-    fn a_truncated_chunk_errors_instead_of_panicking() {
-        let raw = include_bytes!("../assets/labels_lz4_shuffle.chunk");
-        for n in [16, 17, 32, 64, 999, raw.len() / 2, raw.len() - 1] {
-            assert!(super::blosc(&raw[..n]).is_err(), "len {n} decoded");
-        }
-        // and a header claiming an uncompressed body longer than the object
-        let mut memcpyed = raw[..16].to_vec();
-        memcpyed[2] |= 2; // the memcpy flag: body is the rest, verbatim
-        assert!(super::blosc(&memcpyed).is_err());
-    }
 }

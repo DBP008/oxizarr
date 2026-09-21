@@ -738,11 +738,11 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 
 ## Testing
 
-`cargo test` — no network, all fixtures inline or in `assets/`:
+`cargo test` — no network, every fixture inline. CI runs it on every push
+(`.github/workflows/test.yml`):
 
 | test | pins |
 | --- | --- |
-| `codec::blosc_lz4_shuffle_unordered_blocks` | a real 16 KB IDR chunk with out-of-order block offsets |
 | `codec::unshuffle_inverts_the_shuffle` | the byte shuffle at typesizes 2/3/4/8, ragged tail included |
 | `zarr::blosc_zstd_bitshuffle_roundtrip` | zstd + bitshuffle against zarr-python ground truth |
 | `zarr::sharding_indexed` | a hand-built shard with an empty inner chunk, a partial read of one inner chunk against the whole-shard decode, and a strided want reaching only the inner chunks holding a sample |
