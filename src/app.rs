@@ -4098,6 +4098,12 @@ impl eframe::App for App {
         self.dev_panel(ctx);
         self.help_panel(ctx);
 
+        // A phone is narrower than the sidebar's own minimum width, so it covers the
+        // image and leaves nothing to pinch or pan. Close it once, on the first pass
+        // that knows the screen size; the top bar's Image button brings it back.
+        if ctx.cumulative_pass_nr() == 1 && ctx.content_rect().width() < 700.0 {
+            self.show_side = false;
+        }
         if self.show_side {
             egui::SidePanel::left("side")
                 .default_width(330.0)
