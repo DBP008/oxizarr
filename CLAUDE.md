@@ -764,17 +764,17 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | test | pins |
 | --- | --- |
 | `codec::unshuffle_inverts_the_shuffle` | the byte shuffle at typesizes 2/3/4/8, ragged tail included |
-| `zarr::blosc_zstd_bitshuffle_roundtrip` | zstd + bitshuffle against zarr-python ground truth |
+| `zarr::blosc_zstd_bitshuffle_roundtrip` | zstd + bitshuffle against a 361-byte **c-blosc** encoding, inline in the test |
 | `zarr::sharding_indexed` | a hand-built shard with an empty inner chunk, a partial read of one inner chunk against the whole-shard decode, and a strided want reaching only the inner chunks holding a sample |
 | `ngff::chunk_ids_skips_the_chunks_a_step_jumps_over` | a `zstep` skips whole chunks, and its phase is the ROI's origin |
 | `zarr::chunk_larger_than_array` | clipping when the chunk shape exceeds the array |
 | `ngff::parses_v0_5` / `parses_pre_0_4` | both metadata paths |
 | `ngff::bad_omero_does_not_poison_the_parse` | a malformed colour must not cost the axes |
-| `ngff::loads_the_sample_dataset` | end-to-end load of a local dataset |
-| `ngff::cached_volume_matches_the_load_it_replaces` | a volume-cache hit equals the load it stands in for, and a different quantisation range does not hit |
+| `ngff::loads_the_sample_dataset` | *(`#[ignore]`d, network)* end-to-end load of a public IDR store |
+| `ngff::cached_volume_matches_the_load_it_replaces` | *(`#[ignore]`d, network)* a volume-cache hit equals the load it stands in for, and a different quantisation range does not hit |
 | `ngff::eviction_keeps_what_was_used_last` | going over budget drops the least recently *used* entry, not the least recently inserted — a hit has to bump the tick |
 | `app::percentiles_ignore_the_tail` | the bin → value mapping for auto-contrast: a spike gives back its bin's centre, a tail does not drag the window open, and a single bin still opens to one bin's width |
-| `ngff::roi_matches_the_full_read` | a streamed tile equals the same window of a full read |
+| `ngff::roi_matches_the_full_read` | *(`#[ignore]`d, network)* a streamed tile equals the same window of a full read |
 | `ngff::timepoint_picks_its_own_plane` | *(`#[ignore]`d, network)* `t` on a real tczyx store: two timepoints differ, and a tile matches the full read at that `t` |
 | `app::smoothing_keeps_the_stroke_it_was_given` | RDP keeps the ends and never strays past its tolerance, Chaikin rounds the corner without moving the ends, and zero is a no-op |
 | `app::sorting_the_table_does_not_renumber_the_marks` | the table sorts an index vec, so `export`'s ids survive a sort by size |
@@ -788,13 +788,28 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 
 `roi_matches_the_full_read` is the important one — it is what makes streaming safe, and
 it covers both accumulators at once: the full read takes the `f32` path, the tile takes
-the `u8` one, and their bytes must match.
+the `u8` one, and their bytes must match. **It needs the network, so CI does not run
+it.** Run the network tests by hand on both sides of anything that touches the loader:
+
+```sh
+cargo test --release -- --ignored --skip loader_stopwatch --skip timepoint_picks
+```
 
 `ngff::loader_stopwatch` is `#[ignore]`d because it hits the network. It is a stopwatch,
 not an assertion — run it on both sides of a change.
 
-Two tests read a dataset from a sibling `ome-ngff-holoviews` checkout. If that moves,
-they fail; the paths are at the top of `ngff::tests`.
+**Nothing reads a dataset off this machine any more.** Three `ngff` tests used to hold
+an absolute path into one home directory, so the suite passed there and panicked
+everywhere else — including CI, which is why the workflow added in 038448b had never
+actually been green. They now read a public IDR store over HTTP through
+`ngff::tests::sample()` (`$OXIZARR_STORE` overrides it), `#[ignore]`d with the other
+network tests. One z plane of level 2 is one shard per channel, so all three together
+are about a second.
+
+The codec test went the other way, because a decoder pin wants ground truth an
+independent encoder produced, not a store that might change: its chunk is 361 bytes of
+c-blosc output pasted into the test, with the `uv` one-liner that made it in the
+doc comment. Regenerate it the same way if it ever needs to change.
 
 ### Browser checks
 

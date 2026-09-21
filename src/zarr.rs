@@ -526,7 +526,6 @@ mod tests {
     fn whole(a: &Array) -> Vec<Want> {
         a.shape.iter().map(|&n| Want::new(0, n)).collect()
     }
-    const DS: &str = "/home/davide.panzeri/Documents/ome-ngff-holoviews/QEHF1_CC307-1_H9c2_Hoechst_DHAP_A43-5_1-3um_358x163.imzml_deconvolved.ome.zarr/0";
 
     /// A hand-built 4x4 shard of 2x2 inner chunks, one of them empty.
     #[test]
@@ -631,23 +630,65 @@ mod tests {
         );
     }
 
-    /// Ground truth from `zarr`+`numpy` on chunk (0,0,0,0) of the sample dataset.
+    /// Blosc + zstd + **bitshuffle**, the landmine written up under "Codec landmines":
+    /// a plain LSB-first full bit transpose, derived empirically rather than from any
+    /// spec, and skipped entirely on a block that is not a whole number of 8-element
+    /// groups. The chunk below was encoded by **c-blosc**, not by us, so this pins the
+    /// decoder against an independent implementation:
+    ///
+    /// ```text
+    /// uv run --with numcodecs --with numpy python -c "
+    /// import numcodecs, numpy as np
+    /// b = numcodecs.Blosc(cname='zstd', clevel=5, shuffle=numcodecs.Blosc.BITSHUFFLE)
+    /// a = ((np.arange(64*64, dtype='<u2') * 7) % 1000).reshape(64, 64)
+    /// print(','.join(str(x) for x in b.encode(a.tobytes())))"
+    /// ```
+    ///
+    /// It is inline and 361 bytes because the suite is offline and fixture-free: a
+    /// store on disk is one machine's, and a store over the network is IDR's uptime.
     #[test]
     fn blosc_zstd_bitshuffle_roundtrip() {
-        let j: Value =
-            serde_json::from_slice(&std::fs::read(format!("{DS}/zarr.json")).unwrap()).unwrap();
-        let a = Array::parse(&j).unwrap();
-        assert_eq!(a.shape, vec![26, 3, 163, 358]);
-        assert_eq!(a.key(&[0, 1, 0, 0]), "c/0/1/0/0");
-        let raw = std::fs::read(format!("{DS}/{}", a.key(&[0, 0, 0, 0]))).unwrap();
-        let v = a.decode(&[0, 0, 0, 0], &raw, &whole(&a)).unwrap();
-        assert_eq!(v.len(), 163 * 358);
-        let (mn, mx) = v
-            .iter()
-            .fold((f32::MAX, f32::MIN), |(a, b), x| (a.min(*x), b.max(*x)));
-        let sum: f64 = v.iter().map(|x| *x as f64).sum();
-        assert_eq!(mn, 0.0);
-        assert!((mx - 1478.2550048828125).abs() < 1e-3, "max {mx}");
-        assert!((sum - 230740.5).abs() < 1.0, "sum {sum}");
+        #[rustfmt::skip]
+        const CHUNK: &[u8] = &[
+            2, 1, 148, 1, 0, 32, 0, 0, 0, 32, 0, 0, 105, 1, 0, 0, 20, 0, 0, 0, 81, 1, 0,
+            0, 40, 181, 47, 253, 96, 0, 31, 61, 10, 0, 18, 8, 25, 28, 192, 37, 29, 154,
+            254, 167, 183, 198, 223, 248, 7, 253, 117, 5, 169, 9, 109, 113, 201, 111,
+            52, 172, 229, 162, 161, 243, 181, 83, 232, 244, 234, 71, 95, 145, 253, 163,
+            171, 252, 246, 93, 237, 163, 29, 22, 183, 221, 135, 165, 229, 62, 158, 22,
+            242, 177, 150, 81, 133, 231, 138, 170, 234, 185, 42, 3, 141, 97, 30, 101,
+            44, 237, 48, 134, 101, 145, 135, 177, 130, 16, 9, 144, 12, 39, 144, 142, 32,
+            29, 78, 110, 178, 200, 14, 22, 217, 205, 66, 66, 216, 68, 102, 128, 182,
+            168, 209, 226, 81, 105, 216, 13, 160, 131, 164, 57, 18, 160, 16, 84, 40, 42,
+            69, 128, 112, 60, 2, 65, 8, 66, 128, 64, 5, 4, 81, 75, 34, 9, 176, 242, 73,
+            121, 186, 111, 173, 52, 247, 178, 190, 247, 178, 190, 55, 217, 151, 250,
+            221, 151, 250, 221, 204, 222, 212, 239, 222, 212, 239, 6, 229, 82, 140, 202,
+            13, 42, 49, 161, 76, 60, 173, 100, 181, 137, 153, 22, 204, 214, 12, 109,
+            145, 219, 230, 56, 74, 108, 67, 74, 108, 135, 63, 219, 246, 63, 219, 246,
+            159, 95, 182, 79, 90, 182, 79, 22, 231, 198, 45, 85, 158, 47, 114, 222, 42,
+            49, 148, 253, 79, 139, 129, 235, 207, 122, 179, 36, 167, 67, 150, 12, 128,
+            157, 68, 56, 190, 105, 179, 3, 251, 167, 212, 132, 170, 85, 153, 30, 237,
+            18, 225, 240, 179, 247, 7, 246, 73, 60, 231, 42, 62, 39, 172, 23, 194, 121,
+            254, 138, 251, 251, 13, 166, 126, 107, 113, 199, 10, 152, 146, 132, 65, 65,
+            93, 130, 6, 209, 60, 188, 141, 104, 15, 95, 215, 215, 63, 166, 136, 188,
+            170, 37, 183, 183, 228, 106, 232, 41, 78, 28, 205, 11, 222, 142, 114, 253,
+            79, 49, 252, 183, 162, 254, 250, 12, 62
+        ];
+        let meta: Value = serde_json::from_str(
+            r#"{"zarr_format":3,"node_type":"array","shape":[64,64],"data_type":"uint16",
+                "chunk_grid":{"name":"regular","configuration":{"chunk_shape":[64,64]}},
+                "chunk_key_encoding":{"name":"default"},"fill_value":0,
+                "codecs":[{"name":"bytes","configuration":{"endian":"little"}},
+                          {"name":"blosc","configuration":{"cname":"zstd","clevel":5,
+                           "shuffle":"bitshuffle","typesize":2,"blocksize":0}}]}"#,
+        )
+        .unwrap();
+        let a = Array::parse(&meta).unwrap();
+        let v = a.decode(&[0, 0], CHUNK, &whole(&a)).unwrap();
+        assert_eq!(v.len(), 64 * 64);
+        // every voxel, not a checksum: a bit transpose that is off by one bit plane
+        // still sums the same if it only moves values between elements
+        for (i, got) in v.iter().enumerate() {
+            assert_eq!(*got, ((i as u32 * 7) % 1000) as f32, "voxel {i}");
+        }
     }
 }

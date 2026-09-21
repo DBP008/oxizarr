@@ -1510,10 +1510,31 @@ mod tests {
         assert_eq!(o.channels.len(), 1);
     }
 
-    const SAMPLE: &str = "/home/davide.panzeri/Documents/ome-ngff-holoviews/QEHF1_CC307-1_H9c2_Hoechst_DHAP_A43-5_1-3um_358x163.imzml_deconvolved.ome.zarr";
+    /// A public store, so these run on any machine rather than off one disk. Sharded
+    /// blosc+zstd, `czyx`, uint16 labels, three levels; level 2 is 67x68x236, and one
+    /// z plane of it is a single shard per channel. Override with `OXIZARR_STORE`.
+    ///
+    /// They are `#[ignore]`d with the other network tests: CI has no business
+    /// depending on IDR being up, and `cargo test` stays offline.
+    fn sample() -> Store {
+        Store::Http(std::env::var("OXIZARR_STORE").unwrap_or_else(|_| {
+            "https://livingobjects.ebi.ac.uk/idr/zarr/v0.5/idr0062A/6001240_labels.zarr".into()
+        }))
+    }
+
+    /// One z plane of level 2, which is a single shard per channel.
+    fn plane(origin: [usize; 3], size: [usize; 3]) -> Roi {
+        Roi {
+            level: 2,
+            t: 0,
+            origin,
+            size,
+            zstep: 1,
+        }
+    }
 
     fn load(roi: Roi, fixed: Option<&[(f32, f32)]>) -> (Image, Arc<Volume>) {
-        let store = Store::Dir(SAMPLE.into());
+        let store = sample();
         let img = pollster::block_on(load_image(&store, "")).unwrap();
         let cache = Arc::new(Mutex::new(Cache::default()));
         let p = Arc::new(AtomicU32::new(0));
@@ -1524,18 +1545,13 @@ mod tests {
     /// The volume cache must hand back the same bytes, and must not hand back a
     /// volume quantised against a different range.
     #[test]
+    #[ignore = "network"]
     fn cached_volume_matches_the_load_it_replaces() {
-        let store = Store::Dir(SAMPLE.into());
+        let store = sample();
         let img = pollster::block_on(load_image(&store, "")).unwrap();
         let cache = Arc::new(Mutex::new(Cache::default()));
         let p = Arc::new(AtomicU32::new(0));
-        let roi = Roi {
-            level: 0,
-            t: 0,
-            origin: [0; 3],
-            size: [358, 163, 1],
-            zstep: 1,
-        };
+        let roi = plane([0; 3], [67, 68, 1]);
         let go = |fixed: Option<&[(f32, f32)]>| {
             pollster::block_on(load_roi(&store, &img, roi, fixed, &cache, &p)).unwrap()
         };
@@ -1556,52 +1572,35 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "network"]
     fn loads_the_sample_dataset() {
-        let full = Roi {
-            level: 0,
-            t: 0,
-            origin: [0; 3],
-            size: [358, 163, 1],
-            zstep: 1,
-        };
-        let (img, v) = load(full, None);
-        assert_eq!(img.axes, ["t", "c", "y", "x"]);
-        assert_eq!(img.channels.len(), 3);
-        assert_eq!(img.voxel(0), [1.0, 1.3, 1.3]);
-        assert_eq!(v.nc, 3);
-        assert_eq!(v.data.len(), 358 * 163 * 3);
-        assert!((v.range[0].1 - 1478.255).abs() < 1e-2, "{:?}", v.range);
+        let (img, v) = load(plane([0; 3], [67, 68, 1]), None);
+        assert_eq!(img.axes, ["c", "z", "y", "x"]);
+        assert_eq!(img.channels.len(), 2);
+        assert_eq!(img.dims(2), [67, 68, 236]);
+        // z, y, x in micrometers, off the level's own coordinateTransformation
+        let vox = img.voxel(2);
+        assert!((vox[0] - 0.500_202_5).abs() < 1e-6, "{vox:?}");
+        assert!((vox[1] - 1.441_592_6).abs() < 1e-6, "{vox:?}");
+        assert_eq!(vox[1], vox[2], "in-plane voxels are square here");
+        assert_eq!(v.nc, 2);
+        assert_eq!(v.data.len(), 67 * 68 * 2);
         assert!(v.data.iter().filter(|b| **b > 0).count() > 1000);
     }
 
     /// A sub-region must hold exactly the same voxels as the matching window of the
     /// full read — this is what makes streaming tiles safe.
     #[test]
+    #[ignore = "network"]
     fn roi_matches_the_full_read() {
-        let (_, full) = load(
-            Roi {
-                level: 0,
-                t: 0,
-                origin: [0; 3],
-                size: [358, 163, 1],
-                zstep: 1,
-            },
-            None,
-        );
-        let roi = Roi {
-            level: 0,
-            t: 0,
-            origin: [100, 40, 0],
-            size: [50, 30, 1],
-            zstep: 1,
-        };
-        let (_, part) = load(roi, Some(&full.range));
-        assert_eq!(part.data.len(), 50 * 30 * 3);
-        for c in 0..3 {
-            for y in 0..30 {
-                for x in 0..50 {
-                    let a = full.data[(c * 163 + 40 + y) * 358 + 100 + x];
-                    let b = part.data[(c * 30 + y) * 50 + x];
+        let (_, full) = load(plane([0; 3], [67, 68, 1]), None);
+        let (_, part) = load(plane([20, 10, 0], [30, 25, 1]), Some(&full.range));
+        assert_eq!(part.data.len(), 30 * 25 * 2);
+        for c in 0..2 {
+            for y in 0..25 {
+                for x in 0..30 {
+                    let a = full.data[(c * 68 + 10 + y) * 67 + 20 + x];
+                    let b = part.data[(c * 25 + y) * 30 + x];
                     assert_eq!(a, b, "c{c} y{y} x{x}");
                 }
             }
