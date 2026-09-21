@@ -13,6 +13,7 @@ the pixels. It also builds native, which is the fastest way to debug the data pa
 | `src/main.rs` | eframe boot (native + wasm) and the wgpu device request |
 | `src/store.rs` | byte sources: HTTP, File System Access API, native fs. One async `get` |
 | `.cargo/config.toml` | `--cfg=web_sys_unstable_apis` for the File System Access bindings |
+| `web/index.html` | the page trunk builds (`Trunk.toml` points at it) and the `#boot` splash |
 | `src/codec.rs` | blosc / zstd / gzip / zlib and the blosc shuffle filters |
 | `src/zarr.rs` | Zarr v2 + v3 array metadata, chunk keys, sharding, chunk → `f32` |
 | `src/ngff.rs` | OME metadata, the document model, and the ROI loader |
@@ -292,7 +293,9 @@ Measured against the commit before this work, same `opt-level`, same machine:
 
 ### libzstd, behind a feature
 
-`--features libzstd` swaps `ruzstd` for the C library in `codec::blosc`. On one
+`--features libzstd` swaps `ruzstd` for the C library in `codec::blosc`. `Trunk.toml`
+turns it on for every `trunk` build, so the web build needs `clang` + `lld`; delete that
+`features` line for the pure-Rust one. On one
 `idr0066` level-4 shard (10 inner chunks, blosc+zstd, typesize 2), best of five:
 
 | | ruzstd | libzstd |
@@ -618,7 +621,7 @@ disagree, `keys` is the one that is right.
 
 **Starting up** is two waits, and they want different things. The first is the 7 MB
 wasm, which egui cannot draw over because egui is what is being fetched — that is the
-`#boot` splash in `index.html`, and `main.rs` takes it down *when `WebRunner::start`
+`#boot` splash in `web/index.html`, and `main.rs` takes it down *when `WebRunner::start`
 resolves*, never on a timer: a timer either uncovers a black page on a slow fetch or
 hides a painted canvas on a fast one. A failed start writes the error into the splash,
 since the canvas is blank and the panic hook only reaches the console. The second wait
@@ -735,7 +738,7 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 
 ## Testing
 
-`cargo test` — no network, all fixtures inline or in `tests/data`:
+`cargo test` — no network, all fixtures inline or in `assets/`:
 
 | test | pins |
 | --- | --- |
@@ -778,7 +781,7 @@ Rendering can only be verified in a browser. The harness used throughout:
 ```sh
 trunk build --release --dist /tmp/pwdist --public-url /dist/
 # serve a dir containing dist -> /tmp/pwdist, then drive chromium headless
-uv run --with playwright python shot.py "http://localhost:8731/dist/#<store url>" out.png 30000
+uv run --with playwright python scripts/shot.py "http://localhost:8731/dist/#<store url>" out.png 30000
 ```
 
 with `--enable-unsafe-swiftshader --use-angle=swiftshader`, which exercises the **WebGL2
@@ -792,7 +795,7 @@ https://livingobjects.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001247.zarr          # u
 https://livingobjects.ebi.ac.uk/idr/zarr/v0.1/179706.zarr                    # pre-0.4, 329 t
 ```
 
-`shot.py` echoes the console and exits non-zero if the page logged an error. A handful
+`scripts/shot.py` echoes the console and exits non-zero if the page logged an error. A handful
 of 404s is normal — that is how bioformats2raw series and label paths are probed.
 
 For a rendering change, build the previous commit to a second `--dist` and diff the

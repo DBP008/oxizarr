@@ -1,0 +1,5 @@
+[build]
+target = "web/index.html"
+# libzstd is ~10x ruzstd on real chunks. It needs a C toolchain (clang, plus lld
+# for wasm32); drop this line to build the pure-Rust way. See CLAUDE.md.
+features = ["libzstd"]

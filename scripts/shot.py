@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Screenshot the viewer in headless chromium — the only way to check rendering.
 
-    uv run --with playwright python shot.py "<url>" out.png [wait_ms]
+    uv run --with playwright python scripts/shot.py "<url>" out.png [wait_ms]
 
 Headless chromium has no WebGPU, so this exercises the WebGL2 fallback path via
 swiftshader. Console output is echoed, and a non-zero exit means the page logged

@@ -196,7 +196,7 @@ mod tests {
 
     #[test]
     fn blosc_lz4_shuffle_unordered_blocks() {
-        let raw = include_bytes!("../tests/data/labels_lz4_shuffle.chunk");
+        let raw = include_bytes!("../assets/labels_lz4_shuffle.chunk");
         let out = super::blosc(raw).unwrap();
         assert_eq!(out.len(), 553_656);
         let v: Vec<i8> = out.iter().map(|b| *b as i8).collect();
@@ -210,7 +210,7 @@ mod tests {
     /// not take the tab down with it.
     #[test]
     fn a_truncated_chunk_errors_instead_of_panicking() {
-        let raw = include_bytes!("../tests/data/labels_lz4_shuffle.chunk");
+        let raw = include_bytes!("../assets/labels_lz4_shuffle.chunk");
         for n in [16, 17, 32, 64, 999, raw.len() / 2, raw.len() - 1] {
             assert!(super::blosc(&raw[..n]).is_err(), "len {n} decoded");
         }
