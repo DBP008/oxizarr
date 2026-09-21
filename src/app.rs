@@ -3542,7 +3542,7 @@ impl App {
 
     fn setup(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         ui.add_space(4.0);
-        ui.heading("OME-NGFF viewer");
+        ui.heading("oxizarr");
         ui.label(
             RichText::new(&self.backend)
                 .small()

@@ -1,4 +1,4 @@
-# 🔬 OME-NGFF viewer
+# 🔬 oxizarr
 
 A multi-channel viewer for OME-NGFF / OME-Zarr images that runs entirely in your
 browser. Nothing is uploaded and no server is involved: the page fetches the chunks it

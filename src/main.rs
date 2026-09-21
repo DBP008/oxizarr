@@ -11,7 +11,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
     use eframe::egui_wgpu::{wgpu, WgpuSetup, WgpuSetupCreateNew};
     let setup = WgpuSetupCreateNew {
         device_descriptor: std::sync::Arc::new(|a: &wgpu::Adapter| wgpu::DeviceDescriptor {
-            label: Some("ome-ngff-viewer"),
+            label: Some("oxizarr"),
             required_features: wgpu::Features::empty(),
             required_limits: a.limits(),
             ..Default::default()
@@ -28,7 +28,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
 fn main() -> eframe::Result<()> {
     env_logger::init();
     eframe::run_native(
-        "OME-NGFF viewer",
+        "oxizarr",
         eframe::NativeOptions {
             renderer: eframe::Renderer::Wgpu,
             wgpu_options: wgpu_options(),

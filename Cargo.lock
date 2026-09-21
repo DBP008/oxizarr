@@ -2010,33 +2010,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "ome-ngff-viewer"
-version = "0.1.0"
-dependencies = [
- "bytemuck",
- "console_error_panic_hook",
- "eframe",
- "egui",
- "egui-phosphor",
- "ehttp",
- "env_logger",
- "flate2",
- "futures-util",
- "glam",
- "js-sys",
- "lz4_flex",
- "ome_zarr_metadata",
- "pollster",
- "ruzstd",
- "serde_json",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
- "wgpu",
- "zstd",
-]
-
-[[package]]
 name = "ome_zarr_metadata"
 version = "0.3.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2089,6 +2062,33 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "36820e9051aca1014ddc75770aab4d68bc1e9e632f0f5627c4086bc216fb583b"
 dependencies = [
  "ttf-parser",
+]
+
+[[package]]
+name = "oxizarr"
+version = "0.1.0"
+dependencies = [
+ "bytemuck",
+ "console_error_panic_hook",
+ "eframe",
+ "egui",
+ "egui-phosphor",
+ "ehttp",
+ "env_logger",
+ "flate2",
+ "futures-util",
+ "glam",
+ "js-sys",
+ "lz4_flex",
+ "ome_zarr_metadata",
+ "pollster",
+ "ruzstd",
+ "serde_json",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+ "wgpu",
+ "zstd",
 ]
 
 [[package]]
