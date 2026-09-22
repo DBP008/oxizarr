@@ -85,9 +85,14 @@ eframe defaults to WebGL2 baseline limits, which cap 3D textures at **256** voxe
 3. `Doc::zstep` — how coarsely to sample z. See
    [The pyramid forgets z](#the-pyramid-forgets-z).
 4. Snap the box to `Array::grain()` — the **inner** chunk on a sharded array, the
-   chunk otherwise — then coarsen the level until it `fits()`. Snapping to the
+   chunk otherwise. Snapping to the
    shard rounds every view up to 2048 voxels an axis on the IDR v0.5 stores,
    which is the whole plane, and costs several pyramid levels of detail.
+   The snap is **given up before the level is**: the tail first, then the origin,
+   and only then coarsen. A bioformats2raw store with 512³ chunks has a snapped
+   box of 134 M voxels at every fine level — nearly 3× the budget — so snapping
+   alone put levels 0..2 permanently out of reach. Each candidate spans the same
+   chunks or fewer, so giving up the alignment costs cache reuse, never a fetch.
 
 The **Dev** panel (top bar, last of the four; off by default) is the window onto all of
 this: `Doc::busy` gives it the progress bar for whichever load is in flight, and
@@ -165,6 +170,13 @@ decodes, because decompression is ~85% of a load and runs on the paint thread in
 browser; what it removes is the round trip. Neighbours overlap the current ROI, so only
 their new edge costs anything, and an `AtomicBool` calls the whole thing off the moment
 a real load starts (`Doc::request` sets it).
+
+A step is `min(grain, size)`: since `desired()` can now hand back a box *smaller* than
+a grain, a whole-grain step would leave a gap and warm a chunk column that does not
+touch the one on screen. And a grain over 4 M voxels warms **nothing** — a 512³ uint16
+grain is ~98 MB on the wire, so six neighbours would fetch 590 MB to speculate with,
+into a 512 MB cache it would evict entirely. IDR's inner chunks are a few hundred KB
+and are unaffected.
 
 `Doc::stream()` debounces 0.25 s after the target stops changing, so a drag does not
 chase itself. It owns *every* base reload too (`Doc::base_due`, 0.2 s): a new z slab, a

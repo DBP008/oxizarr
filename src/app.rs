@@ -612,27 +612,36 @@ impl Doc {
             let cs = img.levels[level].array.grain();
             let cd = |name: &str| img.axis(name).map_or(1, |i| cs[i].max(1));
             let chunk = [cd("x"), cd("y"), cd("z")];
-            let mut origin = [0usize; 3];
-            let mut size = [0usize; 3];
+            let mut lo = [0usize; 3];
+            let mut hi = [0usize; 3];
             for a in 0..3 {
                 // lo must stay a valid index: the crosshair can sit exactly on 1.0,
                 // and `clamp` panics when its bounds cross
-                let lo = ((vis[a][0] * dims[a] as f32).max(0.0) as usize).min(dims[a] - 1);
-                let hi = ((vis[a][1] * dims[a] as f32).ceil() as usize).clamp(lo + 1, dims[a]);
-                let o = lo / chunk[a] * chunk[a];
-                origin[a] = o;
-                size[a] = (hi.div_ceil(chunk[a]) * chunk[a]).min(dims[a]) - o;
+                lo[a] = ((vis[a][0] * dims[a] as f32).max(0.0) as usize).min(dims[a] - 1);
+                hi[a] = ((vis[a][1] * dims[a] as f32).ceil() as usize).clamp(lo[a] + 1, dims[a]);
             }
-            // the z step is what the budget is checked against: it is the loaded
-            // depth, not the box's
-            if self.fits([size[0], size[1], size[2].div_ceil(zstep)], nc) {
-                return Some(Roi {
-                    level,
-                    t: self.t,
-                    origin,
-                    size,
-                    zstep,
-                });
+            // Snapping to whole chunks is what lets a small pan reuse the ROI it
+            // already has, but a store with 512³ chunks (bioformats2raw writes those)
+            // has a snapped box of 134 M voxels at *every* fine level — several times
+            // the budget — so snapping alone would put levels 0..2 out of reach
+            // forever. Give up the alignment one step at a time instead of coarsening:
+            // the tail first, then the origin. Every candidate spans the same chunks
+            // or fewer, so nothing extra is ever fetched.
+            let al = [0, 1, 2].map(|a| lo[a] / chunk[a] * chunk[a]);
+            let ah = [0, 1, 2].map(|a| (hi[a].div_ceil(chunk[a]) * chunk[a]).min(dims[a]));
+            for (origin, e) in [(al, ah), (al, hi), (lo, hi)] {
+                let size = [0, 1, 2].map(|a| e[a] - origin[a]);
+                // the z step is what the budget is checked against: it is the loaded
+                // depth, not the box's
+                if self.fits([size[0], size[1], size[2].div_ceil(zstep)], nc) {
+                    return Some(Roi {
+                        level,
+                        t: self.t,
+                        origin,
+                        size,
+                        zstep,
+                    });
+                }
             }
             if level + 1 >= img.levels.len() {
                 return None;
@@ -705,7 +714,21 @@ impl Doc {
         self.prefetched = Some(roi);
         let dims = img.dims(roi.level);
         let g = img.levels[roi.level].array.grain();
-        let step = ["x", "y", "z"].map(|n| img.axis(n).map_or(1, |i| g[i].max(1)));
+        // A neighbour costs one grain of bytes per axis, and a grain of 512³ uint16 is
+        // ~98 MB on the wire: six of those is 590 MB fetched to speculate with, into a
+        // 512 MB cache it would evict entirely.
+        // ponytail: a voxel count, not the compressed size the cache actually spends;
+        // key it off `Cache`'s measured bytes per chunk if a store lands in between.
+        if g.iter().product::<usize>() > 4 << 20 {
+            return;
+        }
+        // one grain over, or one box over where the box is smaller than a grain —
+        // `desired` gives up the chunk alignment when a grain will not fit the budget
+        let step = [0, 1, 2].map(|a| {
+            img.axis(["x", "y", "z"][a])
+                .map_or(1, |i| g[i].max(1))
+                .min(roi.size[a])
+        });
         let mut next = vec![];
         for a in 0..3 {
             if a == 2 && roi.zstep > 1 {
