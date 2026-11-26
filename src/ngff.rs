@@ -62,6 +62,10 @@ pub struct Level {
     pub path: String,
     pub array: Array,
     pub scale: Vec<f32>,
+    /// Sample every n-th voxel of `array` along x, y, z. `[1; 3]` for a stored level;
+    /// more on the ones `Image::extend_pyramid` makes up when the coarsest stored
+    /// level is too big for the GPU. `scale` already carries the stride.
+    pub stride: [usize; 3],
 }
 
 /// One selectable image inside a store (a plate well, a bioformats2raw series, …).
@@ -98,8 +102,48 @@ impl Image {
         self.axes.iter().position(|a| a == name)
     }
     pub fn len_of(&self, level: usize, name: &str) -> usize {
-        self.axis(name)
-            .map_or(1, |i| self.levels[level].array.shape[i])
+        let lv = &self.levels[level];
+        let s = ["x", "y", "z"]
+            .iter()
+            .position(|a| *a == name)
+            .map_or(1, |a| lv.stride[a]);
+        self.axis(name).map_or(1, |i| lv.array.shape[i].div_ceil(s))
+    }
+    /// `Array::grain` in this level's own voxels, as x, y, z.
+    pub fn grain(&self, level: usize) -> [usize; 3] {
+        let lv = &self.levels[level];
+        [0, 1, 2].map(|a| {
+            self.axis(["x", "y", "z"][a])
+                .map_or(1, |i| lv.array.grain()[i].div_ceil(lv.stride[a]).max(1))
+        })
+    }
+    /// Pyramid levels made up on the fly below the coarsest stored one, for a store
+    /// whose coarsest level is too big for one 3D texture: each halves x and y, and z
+    /// while z is no coarser than the plane, until `fits` takes it.
+    ///
+    /// Nothing is written: a made-up level is the stored one read with a stride, so it
+    /// still fetches and inflates every chunk of it — a one-off cost the user opts into.
+    // ponytail: nearest sampling, not a mean — a box filter would need `Acc` to
+    // accumulate instead of overwrite. Labels want nearest anyway.
+    pub fn extend_pyramid(&mut self, fits: impl Fn([usize; 3]) -> bool) {
+        loop {
+            let top = self.levels.len() - 1;
+            let (d, v) = (self.dims(top), self.voxel(top));
+            if fits(d) || d == [1; 3] {
+                return;
+            }
+            let mut lv = self.levels[top].clone();
+            let halve = [d[0] > 1, d[1] > 1, d[2] > 1 && v[0] <= v[1].max(v[2])];
+            for (a, n) in ["x", "y", "z"].iter().enumerate() {
+                if halve[a] {
+                    lv.stride[a] *= 2;
+                    if let Some(i) = self.axis(n) {
+                        lv.scale[i] *= 2.0;
+                    }
+                }
+            }
+            self.levels.push(lv);
+        }
     }
     /// Size of one voxel along z, y, x at this level, in `unit`s.
     pub fn voxel(&self, level: usize) -> [f32; 3] {
@@ -138,6 +182,45 @@ pub struct Roi {
     /// physical box either way — the renderer's `bmin`/`bmax` do not change, only how
     /// densely the texture samples it. See `Doc::desired`.
     pub zstep: usize,
+    /// Which stored channels fill the texture's channel slots, in order.
+    pub ch: Chans,
+}
+
+/// The stored channels a load packs, ascending, at most `MAX_CHANNELS` — the
+/// shader's slot count. A store can hold hundreds (an imaging-MS store has one per
+/// m/z); only the ones on screen are read.
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct Chans {
+    ids: [u16; MAX_CHANNELS],
+    n: u8,
+}
+
+impl Chans {
+    /// Stored channels `0..n`.
+    pub fn first(n: usize) -> Self {
+        Self::of(0..n)
+    }
+    /// The first `MAX_CHANNELS` of `it`, which must be ascending.
+    pub fn of(it: impl IntoIterator<Item = usize>) -> Self {
+        let mut c = Chans {
+            ids: [0; MAX_CHANNELS],
+            n: 0,
+        };
+        for (k, i) in it.into_iter().take(MAX_CHANNELS).enumerate() {
+            c.ids[k] = i as u16;
+            c.n = k as u8 + 1;
+        }
+        c
+    }
+    pub fn ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.ids[..self.n as usize].iter().map(|&i| i as usize)
+    }
+    pub fn len(&self) -> usize {
+        self.n as usize
+    }
+    pub fn get(&self, k: usize) -> usize {
+        self.ids[k] as usize
+    }
 }
 
 impl Roi {
@@ -274,7 +357,7 @@ impl<V: Clone> Lru<V> {
     }
 }
 
-const FALLBACK: [[f32; 3]; 6] = [
+pub const FALLBACK: [[f32; 3]; 6] = [
     [0.0, 1.0, 0.0],
     [1.0, 0.0, 1.0],
     [0.0, 1.0, 1.0],
@@ -591,6 +674,7 @@ pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
             path: d.path.clone(),
             array,
             scale,
+            stride: [1; 3],
         });
     }
     if levels.is_empty() {
@@ -615,7 +699,7 @@ pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
         .iter()
         .position(|a| a == "c")
         .map_or(1, |i| levels[0].array.shape[i]);
-    let channels = (0..nc.min(MAX_CHANNELS))
+    let channels = (0..nc)
         .map(|i| {
             let o = ome.channels.get(i);
             let w = |k: &str, d: f32| {
@@ -646,7 +730,9 @@ pub async fn load_image(store: &Store, path: &str) -> Result<Image, String> {
                 dmax,
                 lo: w("start", dmin),
                 hi: w("end", dmax),
-                on: o.is_none_or(|o| o["active"].as_bool().unwrap_or(true)),
+                // the shader has `MAX_CHANNELS` slots: beyond that, start with the
+                // first ones on and let the user pick
+                on: i < MAX_CHANNELS && o.is_none_or(|o| o["active"].as_bool().unwrap_or(true)),
             }
         })
         .collect();
@@ -710,7 +796,9 @@ impl Acc {
         }
         let src: Vec<usize> = (0..rank).map(|i| eff[i + 1..].iter().product()).collect();
         let fast = rank - 1;
-        let (dstep, n) = (ds[fast], hi[fast] - lo[fast]);
+        // the fastest axis is strided too on a made-up level
+        let (dstep, st) = (ds[fast], want[fast].step);
+        let n = (hi[fast] - lo[fast]).div_ceil(st);
         // 1 only in the pathological layout where the channel axis is the fastest
         let cstep = usize::from(dstep == plane);
         let mut idx = lo.clone();
@@ -723,16 +811,18 @@ impl Acc {
                 s += idx[i] * src[i];
             }
             match self {
-                Acc::F32(v) if dstep == 1 => v[d..d + n].copy_from_slice(&vals[s..s + n]),
+                Acc::F32(v) if dstep == 1 && st == 1 => {
+                    v[d..d + n].copy_from_slice(&vals[s..s + n])
+                }
                 Acc::F32(v) => {
                     for k in 0..n {
-                        v[d + k * dstep] = vals[s + k];
+                        v[d + k * dstep] = vals[s + k * st];
                     }
                 }
                 Acc::U8(v) => {
                     let mut c = (d / plane) % nc;
                     for k in 0..n {
-                        v[d + k * dstep] = q(vals[s + k], c);
+                        v[d + k * dstep] = q(vals[s + k * st], c);
                         c += cstep;
                     }
                 }
@@ -880,22 +970,60 @@ async fn fetch_chunk(
 
 /// Voxel range each array axis needs for `roi`. Axes we do not display (`t`, and
 /// anything unrecognised) are pinned to one index.
-fn want_of(img: &Image, a: &Array, roi: &Roi, nc: usize) -> Vec<Want> {
+fn want_of(img: &Image, a: &Array, roi: &Roi) -> Vec<Want> {
+    // a made-up level's box is in its own voxels; the array is the stored one
+    let s = img.levels[roi.level].stride;
+    let at = |i: usize, ax: usize, step: usize| Want {
+        lo: roi.origin[ax] * s[ax],
+        hi: ((roi.origin[ax] + roi.size[ax]) * s[ax]).min(a.shape[i]),
+        step: s[ax] * step,
+    };
     (0..a.shape.len())
         .map(|i| match img.axes[i].as_str() {
-            "x" => Want::new(roi.origin[0], roi.origin[0] + roi.size[0]),
-            "y" => Want::new(roi.origin[1], roi.origin[1] + roi.size[1]),
-            "z" => Want {
-                lo: roi.origin[2],
-                hi: roi.origin[2] + roi.size[2],
-                step: roi.zstep.max(1),
-            },
-            "c" => Want::new(0, nc),
+            "x" => at(i, 0, 1),
+            "y" => at(i, 1, 1),
+            "z" => at(i, 2, roi.zstep.max(1)),
+            "c" => Want::new(roi.ch.get(0), roi.ch.get(roi.ch.len() - 1) + 1),
             "t" => {
                 let p = roi.t.min(a.shape[i].saturating_sub(1));
                 Want::new(p, p + 1)
             }
             _ => Want::new(0, 1),
+        })
+        .collect()
+}
+
+/// `want` narrowed to the one stored channel `ch`.
+fn slot_want(want: &[Want], ca: Option<usize>, ch: usize) -> Vec<Want> {
+    let mut w = want.to_vec();
+    if let Some(c) = ca {
+        w[c] = Want::new(ch, ch + 1);
+    }
+    w
+}
+
+/// One chunk a load reads: its grid id, the want to read it with (its own channels
+/// only), and the texture slots it fills.
+type Job = (Vec<usize>, Vec<Want>, Vec<usize>);
+
+/// The chunks `roi` needs. Asked per channel, not over the channel range: channels 3
+/// and 800 must not read the 796 chunks between them.
+fn jobs(img: &Image, a: &Array, roi: &Roi) -> Vec<Job> {
+    let want = want_of(img, a, roi);
+    let ca = img.axis("c");
+    let mut map: std::collections::BTreeMap<Vec<usize>, Vec<usize>> = Default::default();
+    for (k, ch) in roi.ch.ids().enumerate() {
+        for ci in chunk_ids(a, &slot_want(&want, ca, ch)) {
+            map.entry(ci).or_default().push(k);
+        }
+    }
+    map.into_iter()
+        .map(|(ci, ks)| {
+            let mut w = want.clone();
+            if let Some(c) = ca {
+                w[c] = Want::new(roi.ch.get(ks[0]), roi.ch.get(ks[ks.len() - 1]) + 1);
+            }
+            (ci, w, ks)
         })
         .collect()
 }
@@ -949,16 +1077,14 @@ pub async fn prefetch(
     {
         return;
     }
-    let nc = img.len_of(roi.level, "c").min(MAX_CHANNELS);
-    let want = want_of(img, a, &roi, nc);
     let ck = store.name();
     // half the batch size of a real load: this is background traffic
-    for batch in chunk_ids(a, &want).chunks(8) {
+    for batch in jobs(img, a, &roi).chunks(8) {
         if stop.load(Ordering::Relaxed) {
             return;
         }
-        let (ck, want) = (&ck, &want);
-        futures_util::future::join_all(batch.iter().map(|ci| {
+        let ck = &ck;
+        futures_util::future::join_all(batch.iter().map(|(ci, want, _)| {
             let key = format!("{pre}/{}", a.key(ci));
             async move { fetch_chunk(store, a, cache, ck, &key, ci, want).await }
         }))
@@ -978,20 +1104,21 @@ async fn fetch_one<'a>(
     cache: &'a Arc<Mutex<Cache>>,
     ck: &'a str,
     pre: &'a str,
-    ci: &'a Vec<usize>,
-    want: &'a [Want],
-) -> (&'a Vec<usize>, Option<Raw>) {
+    job: &'a Job,
+) -> (&'a Job, Option<Raw>) {
+    let (ci, want, _) = job;
     let key = format!("{pre}/{}", a.key(ci));
-    (ci, fetch_chunk(store, a, cache, ck, &key, ci, want).await)
+    (job, fetch_chunk(store, a, cache, ck, &key, ci, want).await)
 }
 
 pub async fn load_roi(
     store: &Store,
     img: &Image,
     roi: Roi,
-    // quantisation range per channel; pass the previous volume's so a timelapse
-    // keeps a stable brightness instead of auto-levelling every frame
-    fixed: Option<&[(f32, f32)]>,
+    // quantisation range per channel slot, where it is already locked: a timelapse
+    // keeps a stable brightness instead of auto-levelling every frame. A slot past
+    // the end, or `None`, is discovered from this load.
+    fixed: &[Option<(f32, f32)>],
     cache: &Arc<Mutex<Cache>>,
     progress: &Arc<AtomicU32>,
     // The volume is handed back shared: the caller keeps it in an `Arc` anyway, and
@@ -1001,7 +1128,7 @@ pub async fn load_roi(
     let (a, rank) = (&lv.array, lv.array.shape.len());
     let pre = join(&img.prefix, &lv.path);
     let level_dims = img.dims(roi.level);
-    let nc = img.len_of(roi.level, "c").min(MAX_CHANNELS);
+    let nc = roi.ch.len();
     // `sz` is how many z planes are *loaded*: with a step, fewer than the box is deep
     let (sx, sy, sz) = (roi.size[0], roi.size[1], roi.nz());
     if sx == 0 || sy == 0 || sz == 0 {
@@ -1011,27 +1138,32 @@ pub async fn load_roi(
     // agree, since it is what the voxels were quantised against.
     let vk = format!("{}#{pre}#{roi:?}", store.name());
     if let Some(v) = cache.lock().unwrap().vols.get(&vk) {
-        if fixed.is_none_or(|f| f[..v.range.len().min(f.len())] == v.range[..]) {
+        if fixed
+            .iter()
+            .zip(&v.range)
+            .all(|(f, r)| f.is_none_or(|f| f == *r))
+        {
             progress.store(100, Ordering::Relaxed);
             return Ok((v, "cached".into()));
         }
     }
 
     let nvox = sx * sy * sz * nc;
-    let want = want_of(img, a, &roi, nc);
     // Where each array axis lands in the packed volume: the destination index is
     // `sum over axes of (global - off) * ds`, which is `layer = z * nc + c` written
     // out. Resolving the axis names once here is what keeps them out of the inner
     // loop — they used to be matched as strings per voxel.
-    let (ds, off): (Vec<usize>, Vec<usize>) = (0..rank)
+    let ds: Vec<usize> = (0..rank)
         .map(|i| match img.axes[i].as_str() {
-            "x" => (1, roi.origin[0]),
-            "y" => (sx, roi.origin[1]),
-            "z" => (sx * sy * nc, roi.origin[2]),
-            "c" => (sx * sy, 0),
-            _ => (0, 0), // pinned: contributes nothing, and spans one index
+            "x" => 1,
+            "y" => sx,
+            "z" => sx * sy * nc,
+            "c" => sx * sy,
+            _ => 0, // pinned: contributes nothing, and spans one index
         })
-        .unzip();
+        .collect();
+    let ca = img.axis("c");
+    let want = want_of(img, a, &roi);
 
     // Label ids must survive as ids: wrap them into the byte instead of rescaling,
     // which is what a random colour table does with them anyway.
@@ -1048,17 +1180,15 @@ pub async fn load_roi(
     // streaming load already knows it and can pack straight to u8: a quarter of the
     // memory, and two fewer passes over the whole volume. Only the first load, which
     // has to discover the range, needs the f32 accumulator.
-    let known: Option<Vec<(f32, f32)>> = fixed.map(|f| {
-        (0..nc)
-            .map(|c| {
-                if is_label {
-                    (0.0, 255.0)
-                } else {
-                    f[c.min(f.len() - 1)]
-                }
-            })
-            .collect()
-    });
+    let known: Option<Vec<(f32, f32)>> = (0..nc)
+        .map(|c| {
+            if is_label {
+                Some((0.0, 255.0))
+            } else {
+                fixed.get(c).copied().flatten()
+            }
+        })
+        .collect();
     let mut acc = match &known {
         Some(r) => {
             let mut v = vec![0u8; nvox];
@@ -1070,11 +1200,11 @@ pub async fn load_roi(
         None => Acc::F32(vec![a.fill; nvox]),
     };
 
-    let chunk_ids = chunk_ids(a, &want);
+    let jobs = jobs(img, a, &roi);
 
     // the cache is shared between open images, so keys carry the store they came from
     let ck = store.name();
-    let total = chunk_ids.len().max(1);
+    let total = jobs.len().max(1);
     let mut done = 0;
     let (t0, mut t_fetch, mut t_decode, mut t_place) = (now_ms(), 0.0, 0.0, 0.0);
     // 32 fetches in flight, consumed one at a time: a z-stack is hundreds of chunks
@@ -1083,15 +1213,15 @@ pub async fn load_roi(
     // for the fetch. Buffered, they overlap, and the slower of the two is the load.
     // `t_fetch` is therefore only the wait that decoding did not already cover.
     use futures_util::StreamExt;
-    let (ck2, pre2, want2) = (&ck, &pre, &want);
-    let futs: Vec<_> = chunk_ids
+    let (ck2, pre2) = (&ck, &pre);
+    let futs: Vec<_> = jobs
         .iter()
-        .map(|ci| fetch_one(store, a, cache, ck2, pre2, ci, want2))
+        .map(|job| fetch_one(store, a, cache, ck2, pre2, job))
         .collect();
     let mut fetching = futures_util::stream::iter(futs).buffered(32);
     loop {
         let t = now_ms();
-        let Some((ci, got)) = fetching.next().await else {
+        let Some(((ci, jw, slots), got)) = fetching.next().await else {
             break;
         };
         t_fetch += now_ms() - t;
@@ -1103,7 +1233,7 @@ pub async fn load_roi(
             };
             let t = now_ms();
             let vals = match &raw {
-                Raw::Whole(b) => a.decode(ci, b, &want)?,
+                Raw::Whole(b) => a.decode(ci, b, jw)?,
                 Raw::Parts(ps) => {
                     let ps: Vec<(usize, &[u8])> = ps.iter().map(|(s, b)| (*s, &b[..])).collect();
                     a.decode_parts(ci, &ps)?
@@ -1113,16 +1243,26 @@ pub async fn load_roi(
             t_decode += now_ms() - t;
             let t = now_ms();
             let base: Vec<usize> = (0..rank).map(|i| ci[i] * a.chunks[i]).collect();
-            acc.place(
-                &vals,
-                &eff,
-                &base,
-                &want,
-                &ds,
-                &off,
-                (sx * sy, nc),
-                &|v, c| quant(v, known.as_ref().map_or((0.0, 1.0), |r| r[c])),
-            );
+            // once per slot this chunk fills: stored channel `ch` lands in slot `k`,
+            // so its offset on the channel axis is `ch - k` (ascending ids: never < 0)
+            for &k in slots {
+                let sw = slot_want(&want, ca, roi.ch.get(k));
+                // in the stored array's indices, which a made-up level's box is not
+                let mut off: Vec<usize> = sw.iter().map(|w| w.lo).collect();
+                if let Some(c) = ca {
+                    off[c] -= k;
+                }
+                acc.place(
+                    &vals,
+                    &eff,
+                    &base,
+                    &sw,
+                    &ds,
+                    &off,
+                    (sx * sy, nc),
+                    &|v, c| quant(v, known.as_ref().map_or((0.0, 1.0), |r| r[c])),
+                );
+            }
             t_place += now_ms() - t;
             // decoding is on the paint thread in the browser; let it paint
             crate::store::breathe().await;
@@ -1148,9 +1288,13 @@ pub async fn load_roi(
                     }
                 }
             }
-            for r in &mut range {
+            for (c, r) in range.iter_mut().enumerate() {
                 if !r.0.lt(&r.1) {
                     *r = (0.0, 1.0); // empty or all-NaN channel
+                }
+                // a slot whose range is already locked keeps it
+                if let Some(f) = fixed.get(c).copied().flatten() {
+                    *r = f;
                 }
             }
             if is_label {
@@ -1214,18 +1358,21 @@ mod tests {
     #[test]
     fn place_lands_every_voxel_where_the_full_array_has_it() {
         for zstep in 1..=3 {
-            place_case(zstep);
+            place_case(zstep, 1);
         }
+        // a made-up pyramid level strides the fastest axis as well
+        place_case(1, 2);
+        place_case(2, 3);
     }
 
-    fn place_case(zstep: usize) {
+    fn place_case(zstep: usize, xstep: usize) {
         let axes = ["t", "c", "z", "y", "x"];
         let shape = [3usize, 2, 5, 7, 11];
         let chunks = [1usize, 2, 3, 4, 5];
         let (rank, nc, t) = (5, 2, 1);
         let origin = [2usize, 1, 1]; // x, y, z
-        let (sx, sy, zspan) = (6usize, 5usize, 4usize); // zspan is the box; sz is what is loaded
-        let sz = zspan.div_ceil(zstep);
+        let (xspan, sy, zspan) = (6usize, 5usize, 4usize); // spans are the box; sx, sz what is loaded
+        let (sx, sz) = (xspan.div_ceil(xstep), zspan.div_ceil(zstep));
 
         // the value stored at a global position: its flat index in the whole array
         let at = |g: [usize; 5]| ((((g[0] * 2 + g[1]) * 5 + g[2]) * 7 + g[3]) * 11 + g[4]) as f32;
@@ -1233,7 +1380,11 @@ mod tests {
         // the same tables `load_roi` builds
         let want: Vec<Want> = (0..rank)
             .map(|i| match axes[i] {
-                "x" => Want::new(origin[0], origin[0] + sx),
+                "x" => Want {
+                    lo: origin[0],
+                    hi: origin[0] + xspan,
+                    step: xstep,
+                },
                 "y" => Want::new(origin[1], origin[1] + sy),
                 "z" => Want {
                     lo: origin[2],
@@ -1302,7 +1453,13 @@ mod tests {
             for c in 0..nc {
                 for y in 0..sy {
                     for x in 0..sx {
-                        let w = at([t, c, origin[2] + z * zstep, origin[1] + y, origin[0] + x]);
+                        let w = at([
+                            t,
+                            c,
+                            origin[2] + z * zstep,
+                            origin[1] + y,
+                            origin[0] + x * xstep,
+                        ]);
                         let i = ((z * nc + c) * sy + y) * sx + x;
                         assert_eq!(got[i], w, "step {zstep} z{z} c{c} y{y} x{x}");
                         assert_eq!(got8[i], w as i64 as u8, "byte step {zstep} z{z} c{c} y{y}");
@@ -1337,17 +1494,25 @@ mod tests {
             origin: [0; 3],
             size: d,
             zstep: 1,
+            ch: Chans::first(img.len_of(lvl, "c")),
         };
         let cache = Arc::new(Mutex::new(Cache::default()));
         let p = Arc::new(AtomicU32::new(0));
         let (cold, t_cold) =
-            pollster::block_on(load_roi(&store, &img, roi, None, &cache, &p)).unwrap();
+            pollster::block_on(load_roi(&store, &img, roi, &[], &cache, &p)).unwrap();
         // the volume cache would answer the warm run outright; this is timing the
         // decode path, so keep only the compressed chunks
         cache.lock().unwrap().vols.clear();
         println!("cold  (f32 path) {t_cold}");
-        let (_, t_warm) =
-            pollster::block_on(load_roi(&store, &img, roi, Some(&cold.range), &cache, &p)).unwrap();
+        let (_, t_warm) = pollster::block_on(load_roi(
+            &store,
+            &img,
+            roi,
+            &locked(&cold.range),
+            &cache,
+            &p,
+        ))
+        .unwrap();
         println!("warm  (u8 path)  {t_warm}");
 
         // what a zoomed-in pan actually asks for: one corner of each shard
@@ -1357,10 +1522,17 @@ mod tests {
             origin: [0, 0, 0],
             size: [128, 128, d[2]],
             zstep: 1,
+            ch: Chans::first(img.len_of(lvl, "c")),
         };
-        let (_, t_zoom) =
-            pollster::block_on(load_roi(&store, &img, zoom, Some(&cold.range), &cache, &p))
-                .unwrap();
+        let (_, t_zoom) = pollster::block_on(load_roi(
+            &store,
+            &img,
+            zoom,
+            &locked(&cold.range),
+            &cache,
+            &p,
+        ))
+        .unwrap();
         println!("zoom  (u8 path)  {t_zoom}");
 
         // one z plane at level 0, from a cold cache: the 5D browsing case. Where a
@@ -1377,10 +1549,17 @@ mod tests {
             origin: [0, 0, d[2] / 2],
             size: [d[0], d[1], 1],
             zstep: 1,
+            ch: Chans::first(img.len_of(lvl, "c")),
         };
-        let (_, t_plane) =
-            pollster::block_on(load_roi(&store, &img, plane, Some(&cold.range), &cache, &p))
-                .unwrap();
+        let (_, t_plane) = pollster::block_on(load_roi(
+            &store,
+            &img,
+            plane,
+            &locked(&cold.range),
+            &cache,
+            &p,
+        ))
+        .unwrap();
         println!("plane (cold)      {t_plane}");
     }
 
@@ -1404,7 +1583,7 @@ mod tests {
 
         let cache = Arc::new(Mutex::new(Cache::default()));
         let p = Arc::new(AtomicU32::new(0));
-        let load = |roi, fixed: Option<&[(f32, f32)]>| {
+        let load = |roi, fixed: &[Option<(f32, f32)>]| {
             pollster::block_on(load_roi(&store, &img, roi, fixed, &cache, &p))
                 .unwrap()
                 .0
@@ -1415,15 +1594,16 @@ mod tests {
             origin,
             size,
             zstep: 1,
+            ch: Chans::first(img.len_of(0, "c")),
         };
         // one z plane, whole x/y, at two well-separated timepoints
-        let a = load(plane(0, [0, 0, 100], [333, 333, 1]), None);
-        let b = load(plane(40, [0, 0, 100], [333, 333, 1]), Some(&a.range));
+        let a = load(plane(0, [0, 0, 100], [333, 333, 1]), &[]);
+        let b = load(plane(40, [0, 0, 100], [333, 333, 1]), &locked(&a.range));
         assert_eq!(a.data.len(), 333 * 333);
         assert_ne!(a.data, b.data, "t=0 and t=40 returned the same voxels");
 
         // and a tile of t=40 must equal that window of the full t=40 plane
-        let tile = load(plane(40, [100, 40, 100], [50, 30, 1]), Some(&a.range));
+        let tile = load(plane(40, [100, 40, 100], [50, 30, 1]), &locked(&a.range));
         for y in 0..30 {
             for x in 0..50 {
                 assert_eq!(
@@ -1530,10 +1710,16 @@ mod tests {
             origin,
             size,
             zstep: 1,
+            ch: Chans::first(2),
         }
     }
 
-    fn load(roi: Roi, fixed: Option<&[(f32, f32)]>) -> (Image, Arc<Volume>) {
+    /// A volume's measured ranges, as `load_roi`'s per-slot locked ones.
+    fn locked(r: &[(f32, f32)]) -> Vec<Option<(f32, f32)>> {
+        r.iter().copied().map(Some).collect()
+    }
+
+    fn load(roi: Roi, fixed: &[Option<(f32, f32)>]) -> (Image, Arc<Volume>) {
         let store = sample();
         let img = pollster::block_on(load_image(&store, "")).unwrap();
         let cache = Arc::new(Mutex::new(Cache::default()));
@@ -1552,11 +1738,11 @@ mod tests {
         let cache = Arc::new(Mutex::new(Cache::default()));
         let p = Arc::new(AtomicU32::new(0));
         let roi = plane([0; 3], [67, 68, 1]);
-        let go = |fixed: Option<&[(f32, f32)]>| {
+        let go = |fixed: &[Option<(f32, f32)>]| {
             pollster::block_on(load_roi(&store, &img, roi, fixed, &cache, &p)).unwrap()
         };
-        let (a, _) = go(None);
-        let (b, t_b) = go(None);
+        let (a, _) = go(&[]);
+        let (b, t_b) = go(&[]);
         assert_eq!(t_b, "cached");
         // and it is the *same* allocation, not a copy of it — `Volume::data` runs to
         // hundreds of MB, so a hit that memcpys is a hit that is not worth having
@@ -1566,7 +1752,7 @@ mod tests {
 
         // a different quantisation range means different bytes: no hit
         let other: Vec<(f32, f32)> = a.range.iter().map(|r| (r.0, r.1 * 2.0)).collect();
-        let (c, t_c) = go(Some(&other));
+        let (c, t_c) = go(&locked(&other));
         assert_ne!(t_c, "cached");
         assert_ne!(a.data, c.data);
     }
@@ -1574,7 +1760,7 @@ mod tests {
     #[test]
     #[ignore = "network"]
     fn loads_the_sample_dataset() {
-        let (img, v) = load(plane([0; 3], [67, 68, 1]), None);
+        let (img, v) = load(plane([0; 3], [67, 68, 1]), &[]);
         assert_eq!(img.axes, ["c", "z", "y", "x"]);
         assert_eq!(img.channels.len(), 2);
         assert_eq!(img.dims(2), [67, 68, 236]);
@@ -1593,8 +1779,8 @@ mod tests {
     #[test]
     #[ignore = "network"]
     fn roi_matches_the_full_read() {
-        let (_, full) = load(plane([0; 3], [67, 68, 1]), None);
-        let (_, part) = load(plane([20, 10, 0], [30, 25, 1]), Some(&full.range));
+        let (_, full) = load(plane([0; 3], [67, 68, 1]), &[]);
+        let (_, part) = load(plane([20, 10, 0], [30, 25, 1]), &locked(&full.range));
         assert_eq!(part.data.len(), 30 * 25 * 2);
         for c in 0..2 {
             for y in 0..25 {
@@ -1602,6 +1788,62 @@ mod tests {
                     let a = full.data[(c * 68 + 10 + y) * 67 + 20 + x];
                     let b = part.data[(c * 25 + y) * 30 + x];
                     assert_eq!(a, b, "c{c} y{y} x{x}");
+                }
+            }
+        }
+    }
+
+    /// A load of only some channels packs them into the first slots, voxel for voxel
+    /// what a load of every channel has in theirs.
+    #[test]
+    #[ignore = "network"]
+    fn a_picked_channel_fills_its_own_slot() {
+        let (_, full) = load(plane([0; 3], [67, 68, 1]), &[]);
+        let roi = Roi {
+            ch: Chans::of([1]),
+            ..plane([0; 3], [67, 68, 1])
+        };
+        let (_, one) = load(roi, &locked(&full.range[1..]));
+        assert_eq!(one.nc, 1);
+        assert_eq!(one.data[..], full.data[67 * 68..]);
+    }
+
+    /// A made-up pyramid level is the stored one sampled at its stride, voxel for
+    /// voxel — x, y and z all strided, the fastest axis included.
+    #[test]
+    #[ignore = "network"]
+    fn a_made_up_level_samples_the_stored_one() {
+        let (mut img, full) = load(plane([0, 0, 10], [67, 68, 1]), &[]);
+        img.extend_pyramid(|d| d[0] <= 40);
+        assert_eq!(img.levels.len(), 4);
+        assert_eq!(img.levels[3].stride, [2, 2, 2]); // z is finer than the plane here
+        assert_eq!(img.dims(3), [34, 34, 118]);
+        assert_eq!(img.voxel(3)[2], 2.0 * img.voxel(2)[2]);
+        let store = sample();
+        let cache = Arc::new(Mutex::new(Cache::default()));
+        let p = Arc::new(AtomicU32::new(0));
+        let roi = Roi {
+            level: 3,
+            t: 0,
+            origin: [0, 0, 5], // stored plane 10
+            size: [34, 34, 1],
+            zstep: 1,
+            ch: Chans::first(2),
+        };
+        let (v, _) = pollster::block_on(load_roi(
+            &store,
+            &img,
+            roi,
+            &locked(&full.range),
+            &cache,
+            &p,
+        ))
+        .unwrap();
+        for c in 0..2 {
+            for y in 0..34 {
+                for x in 0..34 {
+                    let a = full.data[(c * 68 + 2 * y) * 67 + 2 * x];
+                    assert_eq!(a, v.data[(c * 34 + y) * 34 + x], "c{c} y{y} x{x}");
                 }
             }
         }

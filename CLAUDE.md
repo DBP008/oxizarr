@@ -249,8 +249,22 @@ answers those outright, for one memcpy. A hit is only used when `fixed` matches 
 cached volume's `range`, since that is what the bytes were quantised against.
 
 **Quantisation.** Voxels become `u8` against a per-channel range. That range is locked
-from the first volume of an image (`Doc::norm`) so a timelapse does not auto-level and
-flicker. Label images skip rescaling entirely: `v as i64 as u8` keeps ids as ids.
+per *stored* channel the first time a load measures signal in it (`Doc::norm`, `None`
+until then) so a timelapse does not auto-level and flicker. `load_roi`'s `fixed` is per
+slot: all known packs straight to `u8`, any unknown takes the `f32` path and keeps the
+known slots on their locked range. Label images skip rescaling entirely: `v as i64 as u8`
+keeps ids as ids.
+
+**Channels past the shader's 16 slots.** An imaging-MS store has one channel per m/z —
+852 on the one that found this. Every channel is listed; `Roi::ch` (`Chans`) says which
+stored channels fill the texture's slots. With 16 or fewer that is all of them, as
+before, so toggling an eye is free; past 16 it is the ones switched on
+(`app::chans_of`), toggling reloads, and the eye refuses a 17th. `ngff::jobs` asks
+`chunk_ids` per channel, not over the channel range — channels 3 and 800 must not read
+the 796 chunk columns between them — and places each chunk once per slot it fills, at
+channel offset `ch - k`. Uniforms map slots back through the *base* volume's `ch`, so
+`Doc::stream` holds a detail load until the base has caught up with the channel set.
+`fits` counts loaded slots, never `img.channels.len()`.
 
 A volume with **no signal** has no range to lock. `load_roi` gives such a channel the
 placeholder `(0, 1)`, and locking that blows every later timepoint out to full
@@ -786,7 +800,10 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | `ngff::loads_the_sample_dataset` | *(`#[ignore]`d, network)* end-to-end load of a public IDR store |
 | `ngff::cached_volume_matches_the_load_it_replaces` | *(`#[ignore]`d, network)* a volume-cache hit equals the load it stands in for, and a different quantisation range does not hit |
 | `ngff::eviction_keeps_what_was_used_last` | going over budget drops the least recently *used* entry, not the least recently inserted — a hit has to bump the tick |
+| `app::shuffled_colours_go_only_to_visible_channels_and_stay_distinct` | **Shuffle colours** deals the default palette to the channels that are on, no repeats while it lasts, and leaves the hidden ones alone |
 | `app::percentiles_ignore_the_tail` | the bin → value mapping for auto-contrast: a spike gives back its bin's centre, a tail does not drag the window open, and a single bin still opens to one bin's width |
+| `ngff::a_made_up_level_samples_the_stored_one` | *(`#[ignore]`d, network)* a strided level equals the stored level sampled at the stride, on x, y and z |
+| `ngff::a_picked_channel_fills_its_own_slot` | *(`#[ignore]`d, network)* a load of channel 1 alone equals channel 1 of a load of both |
 | `ngff::roi_matches_the_full_read` | *(`#[ignore]`d, network)* a streamed tile equals the same window of a full read |
 | `ngff::timepoint_picks_its_own_plane` | *(`#[ignore]`d, network)* `t` on a real tczyx store: two timepoints differ, and a tile matches the full read at that `t` |
 | `app::smoothing_keeps_the_stroke_it_was_given` | RDP keeps the ends and never strays past its tolerance, Chaikin rounds the corner without moving the ends, and zero is a no-op |
@@ -871,7 +888,6 @@ Each `ponytail:` in the source, in one line (`wand_in` carries two):
 | `ngff.rs` `fetch_chunk` | fixed 64 KB bridge between inner-chunk spans; tune it if the Dev panel shows request storms |
 | `codec.rs` `bitunshuffle` | scalar bit loop, ~2 ms per 256 KB chunk |
 | `shader.wgsl` | the isosurface field is `textureLoad`, so the surface and its normals are nearest-sampled |
-| `app.rs` `Doc::on_base` | the locked range is whole-volume, not per-channel |
 | `app.rs` `ear_clip` | O(n²), no hole support — a traced region runs to hundreds of vertices |
 | `app.rs` `blur_ring` | one Gaussian pass plus an area-restoring scale, not Taubin's λ\|μ |
 | `app.rs` `Doc::wand_in` | the flood is clamped to the visible box, and takes at most 64 regions a click |
@@ -881,7 +897,14 @@ And the two with no line of their own:
 
 * *(no marker)* Zarr v2 filters and blosclz are not implemented; 3D composite has no
   lighting.
-* *(no marker)* The coarsest pyramid level must fit in one 3D texture.
+* *(no marker)* The coarsest pyramid level must fit in one 3D texture — or the
+  viewport offers **Build a coarser level on the fly** (`Doc::build_pyramid`).
+  `Image::extend_pyramid` appends made-up levels: the stored coarsest one again,
+  with a `Level::stride` per axis and the scale multiplied to match, so everything
+  that reads `dims`/`voxel`/`grain` sees an ordinary level. `want_of` turns the stride
+  into `Want::step` on x, y and z, which is why `Acc::place` strides its fastest-axis
+  run too. Keep `Level::path` the stored one: it is the chunk key. Nearest sampling,
+  and the first load reads every chunk of the stored level — hence a button.
 
 The big one, which is a deliberate refusal rather than a shortcut:
 

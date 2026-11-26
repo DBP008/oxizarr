@@ -1,4 +1,4 @@
-use crate::ngff::{self, Cache, Channel, Cmap, Image, Roi, Source, Volume};
+use crate::ngff::{self, Cache, Channel, Chans, Cmap, Image, Roi, Source, Volume, MAX_CHANNELS};
 use crate::render::{Draw, Resources, Uni, TILES, VIEWS};
 use crate::store::{spawn, Store};
 use eframe::egui_wgpu;
@@ -87,6 +87,10 @@ impl Drag {
 struct Doc {
     id: u64,
     title: String,
+    /// The rename in progress (double-click the sidebar heading), and whether the
+    /// title is the user's: then nothing the store says replaces it.
+    renaming: Option<String>,
+    renamed: bool,
     tx: Sender<Msg>,
     cache: Arc<Mutex<Cache>>,
     max_3d: usize,
@@ -113,9 +117,12 @@ struct Doc {
     /// warm-up off the moment a real load needs the network.
     prefetched: Option<Roi>,
     stop_prefetch: Arc<AtomicBool>,
-    norm: Option<Vec<(f32, f32)>>,
-    /// Histograms from the image's first load, taken once with `norm` and kept.
-    bins: Vec<[u32; 64]>,
+    /// The locked quantisation range per *stored* channel, `None` until a load has
+    /// measured one: a store with more channels than the shader has slots loads them
+    /// a few at a time, so each locks when it is first on screen.
+    norm: Vec<Option<(f32, f32)>>,
+    /// Histograms, taken with `norm` and kept, per stored channel.
+    bins: Vec<Option<[u32; 64]>>,
 
     status: String,
     /// Where the last streamed load's time went. Shown under the status line.
@@ -198,6 +205,8 @@ impl Doc {
         Doc {
             id,
             title,
+            renaming: None,
+            renamed: false,
             tx,
             cache: app.cache.clone(),
             max_3d: app.max_3d,
@@ -218,7 +227,7 @@ impl Doc {
             last_want: None,
             due: 0.0,
             base_due: f64::INFINITY,
-            norm: None,
+            norm: vec![],
             bins: vec![],
             status: "reading…".into(),
             timing: String::new(),
@@ -277,7 +286,7 @@ impl Doc {
         self.img = None;
         self.base = None;
         self.detail = None;
-        self.norm = None;
+        self.norm.clear();
         self.bins.clear();
         self.prefetched = None;
         self.busy_base = true;
@@ -417,9 +426,14 @@ impl Doc {
         }
         self.progress.store(0, Ordering::Relaxed);
         let (store, tx, ctx, id) = (self.store.clone(), self.tx.clone(), ctx.clone(), self.id);
-        let (cache, norm, p) = (self.cache.clone(), self.norm.clone(), self.progress.clone());
+        let norm: Vec<_> = roi
+            .ch
+            .ids()
+            .map(|c| self.norm.get(c).copied().flatten())
+            .collect();
+        let (cache, p) = (self.cache.clone(), self.progress.clone());
         spawn(async move {
-            let r = ngff::load_roi(&store, &img, roi, norm.as_deref(), &cache, &p).await;
+            let r = ngff::load_roi(&store, &img, roi, &norm, &cache, &p).await;
             let m = if detail {
                 Msg::Detail(id, Box::new(r))
             } else {
@@ -447,11 +461,10 @@ impl Doc {
             origin: [0; 3],
             size: dims,
             zstep: self.zstep(self.base_level),
+            ch: self.chans(),
         };
         if self.mode == Mode::Two && dims[2] > 1 {
-            let g = img
-                .axis("z")
-                .map_or(1, |i| img.levels[self.base_level].array.grain()[i].max(1));
+            let g = img.grain(self.base_level)[2];
             let z = ((self.cross[0] * dims[2] as f32) as usize).min(dims[2] - 1);
             roi.origin[2] = z / g * g;
             roi.size[2] = g.min(dims[2] - roi.origin[2]);
@@ -482,9 +495,12 @@ impl Doc {
             v[0],
             unit(&img.unit()),
         );
-        // a label image's own name is usually just "0", and some writers use "/";
-        // in both cases the name we derived from the store is the better one
-        if img.name.chars().any(char::is_alphanumeric) && !img.is_label {
+        // a label image's own name is usually just "0", some writers use "/", and
+        // plenty write a placeholder "Image": in each case the name we derived from
+        // the store — its file name — is the better one
+        let generic =
+            !img.name.chars().any(char::is_alphanumeric) || img.name.eq_ignore_ascii_case("image");
+        if !generic && !img.is_label && !self.renamed {
             self.title = img.name.clone();
         }
         // the pencil's tolerance is in this image's units, so it only has a sensible
@@ -494,10 +510,14 @@ impl Doc {
         self.wand_smooth = 2.0 * v[2];
         // the coarsest level is the whole-image context texture
         self.base_level = img.levels.len() - 1;
-        let nc = img.channels.len().max(1);
-        if !self.fits(img.dims(self.base_level), nc) {
+        let nc = chans_of(&img).len();
+        let d = img.dims(self.base_level);
+        if !self.fits(d, nc) {
             self.busy_base = false;
-            self.status = "coarsest level is too big for this GPU".into();
+            self.status = format!(
+                "coarsest level ({}×{}×{}) is too big for this GPU",
+                d[0], d[1], d[2]
+            );
             self.img = Some(img);
             return;
         }
@@ -522,26 +542,56 @@ impl Doc {
         self.load_base(ctx);
     }
 
+    /// The answer to "coarsest level is too big": strided levels below it, then open
+    /// the image again as if the store had shipped them.
+    fn build_pyramid(&mut self, ctx: &egui::Context) {
+        let Some(mut img) = self.img.take() else {
+            return;
+        };
+        let nc = chans_of(&img).len();
+        img.extend_pyramid(|d| self.fits(d, nc));
+        self.busy_base = true;
+        self.on_image(img, ctx);
+    }
+
+    fn chans(&self) -> Chans {
+        self.img.as_ref().map_or(Chans::first(1), chans_of)
+    }
+
     fn on_base(&mut self, v: Arc<Volume>, gen: u64) {
-        // An empty volume has no range to lock: `Volume::range` falls back to (0, 1)
+        // An empty channel has no range to lock: `Volume::range` falls back to (0, 1)
         // for a channel it found no signal in, and locking that blows every later
         // timepoint out to full intensity. `idr0044A/4007801` opens on t=0, which is
-        // blank; its data starts around t=100.
-        // ponytail: whole-volume, not per-channel — a permanently blank channel
-        // alongside a live one keeps re-levelling. Per-channel needs `norm` to hold
-        // an Option per channel, all the way through `load_roi`'s `fixed`.
-        if self.norm.is_none() && v.data.iter().any(|&b| b != 0) {
-            self.norm = Some(v.range.clone());
-            self.bins = v.bins.clone();
-            if let Some(img) = self.img.as_mut() {
-                for (c, r) in img.channels.iter_mut().zip(&v.range) {
-                    c.dmin = r.0;
-                    c.dmax = r.1;
-                    c.lo = c.lo.clamp(r.0, r.1);
-                    c.hi = c.hi.clamp(r.0, r.1);
-                    if c.hi <= c.lo {
-                        (c.lo, c.hi) = *r;
-                    }
+        // blank; its data starts around t=100. Per channel, so a blank one alongside
+        // a live one waits for its own signal.
+        let plane = v.roi.size[0] * v.roi.size[1];
+        if let Some(img) = self.img.as_mut() {
+            let n = img.channels.len();
+            self.norm.resize(n, None);
+            self.bins.resize(n, None);
+            for (k, ch) in v.roi.ch.ids().enumerate() {
+                if ch >= n || self.norm[ch].is_some() {
+                    continue;
+                }
+                let lit = v
+                    .data
+                    .chunks(plane)
+                    .skip(k)
+                    .step_by(v.nc)
+                    .any(|p| p.iter().any(|&b| b != 0));
+                if !lit {
+                    continue;
+                }
+                let r = v.range[k];
+                self.norm[ch] = Some(r);
+                self.bins[ch] = v.bins.get(k).copied();
+                let c = &mut img.channels[ch];
+                c.dmin = r.0;
+                c.dmax = r.1;
+                c.lo = c.lo.clamp(r.0, r.1);
+                c.hi = c.hi.clamp(r.0, r.1);
+                if c.hi <= c.lo {
+                    (c.lo, c.hi) = r;
                 }
             }
         }
@@ -592,7 +642,7 @@ impl Doc {
     /// The region and level the current view wants loaded at full detail.
     fn desired(&self) -> Option<Roi> {
         let img = self.img.as_ref()?;
-        let nc = img.channels.len().max(1);
+        let nc = chans_of(img).len();
         let vis = self.visible_box();
         // finest level still at or below one texel per screen pixel
         let upp = (0..3)
@@ -609,9 +659,7 @@ impl Doc {
         loop {
             let dims = img.dims(level);
             let zstep = self.zstep(level);
-            let cs = img.levels[level].array.grain();
-            let cd = |name: &str| img.axis(name).map_or(1, |i| cs[i].max(1));
-            let chunk = [cd("x"), cd("y"), cd("z")];
+            let chunk = img.grain(level);
             let mut lo = [0usize; 3];
             let mut hi = [0usize; 3];
             for a in 0..3 {
@@ -640,6 +688,7 @@ impl Doc {
                         origin,
                         size,
                         zstep,
+                        ch: self.chans(),
                     });
                 }
             }
@@ -671,6 +720,11 @@ impl Doc {
             }
         }
         if self.busy_base || self.base.is_none() {
+            return;
+        }
+        // the shader's channel slots follow the base: a detail packing another set
+        // would paint one channel's voxels in another's colour until the base caught up
+        if self.base.as_ref().is_some_and(|b| b.roi.ch != self.chans()) {
             return;
         }
         let Some(want) = self.desired() else { return };
@@ -724,11 +778,8 @@ impl Doc {
         }
         // one grain over, or one box over where the box is smaller than a grain —
         // `desired` gives up the chunk alignment when a grain will not fit the budget
-        let step = [0, 1, 2].map(|a| {
-            img.axis(["x", "y", "z"][a])
-                .map_or(1, |i| g[i].max(1))
-                .min(roi.size[a])
-        });
+        let g = img.grain(roi.level);
+        let step = [0, 1, 2].map(|a| g[a].min(roi.size[a]));
         let mut next = vec![];
         for a in 0..3 {
             if a == 2 && roi.zstep > 1 {
@@ -808,12 +859,16 @@ impl Doc {
                 self.density
             },
         ];
-        if let (Some(v), Some(norm)) = (&self.base, &self.norm) {
-            for (i, c) in img.channels.iter().enumerate().take(v.nc) {
-                let (lo, hi) = norm[i];
+        if let Some(v) = &self.base {
+            // per texture slot: whichever stored channel the base packed there
+            for (k, ch) in v.roi.ch.ids().enumerate() {
+                let (Some(c), Some(Some((lo, hi)))) = (img.channels.get(ch), self.norm.get(ch))
+                else {
+                    continue;
+                };
                 let n = |x: f32| ((x - lo) / (hi - lo).max(1e-9)).clamp(0.0, 1.0);
-                u.color[i] = [c.color[0], c.color[1], c.color[2], c.on as u8 as f32];
-                u.win[i] = [n(c.lo), n(c.hi), c.cmap as u8 as f32, 0.0];
+                u.color[k] = [c.color[0], c.color[1], c.color[2], c.on as u8 as f32];
+                u.win[k] = [n(c.lo), n(c.hi), c.cmap as u8 as f32, 0.0];
             }
         }
         u
@@ -1135,6 +1190,26 @@ impl Doc {
                     egui::FontId::proportional(14.0),
                     Color32::from_gray(140),
                 );
+                let too_big = self
+                    .img
+                    .as_ref()
+                    .is_some_and(|i| !self.fits(i.dims(i.levels.len() - 1), chans_of(i).len()));
+                if too_big && self.busy().is_none() {
+                    let at = egui::Rect::from_center_size(
+                        rect.center() + Vec2::new(0.0, 32.0),
+                        Vec2::new(220.0, 28.0),
+                    );
+                    if ui
+                        .put(at, egui::Button::new("Build a coarser level on the fly"))
+                        .on_hover_text(
+                            "Reads the coarsest stored level with a stride. Nothing is \
+                             written, but the first load fetches and inflates all of it.",
+                        )
+                        .clicked()
+                    {
+                        self.build_pyramid(ui.ctx());
+                    }
+                }
                 return;
             }
             match self.mode {
@@ -1303,8 +1378,39 @@ impl Doc {
     // ---- the per-image half of the sidebar -------------------------------
 
     fn controls(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
-        ui.add(egui::Label::new(RichText::new(&self.title).strong()).truncate())
-            .on_hover_text(&self.title);
+        match &mut self.renaming {
+            Some(buf) => {
+                let r = ui.add(egui::TextEdit::singleline(buf).desired_width(f32::INFINITY));
+                // focus once, on the frame the editor appears; after that leaving it
+                // is how the rename is committed
+                if !r.has_focus() && !r.lost_focus() {
+                    r.request_focus();
+                }
+                if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    self.renaming = None;
+                } else if r.lost_focus() {
+                    // Enter or a click elsewhere commits; an empty name is no name
+                    let t = buf.trim().to_string();
+                    if !t.is_empty() {
+                        self.title = t;
+                        self.renamed = true;
+                    }
+                    self.renaming = None;
+                }
+            }
+            None => {
+                let r = ui
+                    .add(
+                        egui::Label::new(RichText::new(&self.title).strong())
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                    )
+                    .on_hover_text(format!("{}\n(double-click to rename)", self.title));
+                if r.double_clicked() {
+                    self.renaming = Some(self.title.clone());
+                }
+            }
+        }
         // sliders sit between a label and their value box: leave room for both,
         // or the row is wider than the panel and drags the panel wider with it
         ui.spacing_mut().slider_width = (ui.available_width() - 140.0).max(60.0);
@@ -1426,10 +1532,8 @@ impl Doc {
 
         ui.separator();
         ui.label(RichText::new("Channels").strong());
-        let nc = self.base.as_ref().map_or(img.channels.len(), |v| v.nc);
         if let Some(im) = &mut self.img {
-            let n = im.channels.len().min(nc);
-            channels_ui(ui, &mut im.channels[..n], &self.bins);
+            channels_ui(ui, &mut im.channels, &self.bins);
         }
 
         // playback advances one frame per completed load, so it needs no debounce;
@@ -2175,6 +2279,8 @@ impl Doc {
             .channels
             .iter()
             .position(|c| c.on)
+            // the texture slot that stored channel sits in
+            .and_then(|c| v.roi.ch.ids().position(|x| x == c))
             .unwrap_or(0)
             .min(v.nc.saturating_sub(1));
         // ROI axis order, which `dims` shares, is (x, y, z); view order is its reverse
@@ -3574,15 +3680,25 @@ impl App {
                 ui.separator();
                 let mut activate = None;
                 for (i, d) in self.docs.iter_mut().enumerate() {
-                    if ui
+                    let r = ui
                         .selectable_label(d.visible, short(&d.title, 22))
-                        .on_hover_text(format!("{}\n(click to show or hide)", d.title))
-                        .clicked()
-                    {
+                        .on_hover_text(format!(
+                            "{}\n(click to show or hide, double-click to rename)",
+                            d.title
+                        ));
+                    if r.clicked() {
                         d.visible = !d.visible;
                         if d.visible {
                             activate = Some(i);
                         }
+                    }
+                    // the editor is the sidebar heading: one place to type, wherever
+                    // the name was double-clicked
+                    if r.double_clicked() {
+                        d.visible = true;
+                        d.renaming = Some(d.title.clone());
+                        activate = Some(i);
+                        self.show_side = true;
                     }
                 }
                 if let Some(i) = activate {
@@ -3670,13 +3786,18 @@ impl App {
                     ui.add_space(14.0);
                 }
                 ui.checkbox(&mut d.visible, "");
-                if ui
+                let r = ui
                     .selectable_label(i == self.active, short(&d.title, 20))
-                    .on_hover_text(format!("{}\n(click for this image's controls)", d.title))
-                    .clicked()
-                {
+                    .on_hover_text(format!(
+                        "{}\n(click for this image's controls, double-click to rename)",
+                        d.title
+                    ));
+                if r.clicked() {
                     activate = Some(i);
                     d.visible = true;
+                }
+                if r.double_clicked() {
+                    d.renaming = Some(d.title.clone());
                 }
                 if !hosts.is_empty() {
                     let text = match d.overlay_on {
@@ -4246,6 +4367,21 @@ const RED: Color32 = Color32::from_rgb(222, 112, 112);
 #[rustfmt::skip]
 fn on(selected: bool, c: Color32) -> Color32 { if selected { Color32::PLACEHOLDER } else { c } }
 
+/// The stored channels a load packs: all of them when they fit the shader's slots,
+/// so toggling one is free; otherwise the ones switched on.
+fn chans_of(img: &Image) -> Chans {
+    let n = img.channels.len();
+    if n <= MAX_CHANNELS {
+        return Chans::first(n.max(1));
+    }
+    let on = Chans::of((0..n).filter(|&i| img.channels[i].on));
+    if on.len() == 0 {
+        Chans::first(1)
+    } else {
+        on
+    }
+}
+
 /// A filled icon in its own colour, then the label in the widget's. `PLACEHOLDER` is
 /// egui's "use whatever colour this widget would have used", so the words still dim
 /// when the button is disabled and lift when it is selected.
@@ -4265,10 +4401,42 @@ fn iconed(glyph: &str, c: Color32, text: &str) -> egui::text::LayoutJob {
 
 /// The channel list: an eye, a colour dot, the colormap, and a contrast window with
 /// the volume's own histogram behind it. Alt-click an eye to solo that channel.
-fn channels_ui(ui: &mut egui::Ui, chans: &mut [Channel], hist: &[[u32; 64]]) {
+///
+/// Past `MAX_CHANNELS` only the channels switched on are loaded, so at most that
+/// many can be on, and the rest list as a bare eye and name: hundreds of contrast
+/// sliders for channels nobody is looking at is a list nobody can scan.
+fn channels_ui(ui: &mut egui::Ui, chans: &mut [Channel], hist: &[Option<[u32; 64]>]) {
     let mut solo = None;
+    let many = chans.len() > MAX_CHANNELS;
+    let on = chans.iter().filter(|c| c.on).count();
+    let full = on >= MAX_CHANNELS;
+    if many {
+        ui.label(
+            RichText::new(format!(
+                "{} channels · {on} on, at most {MAX_CHANNELS} at once",
+                chans.len()
+            ))
+            .small(),
+        );
+    }
+    ui.horizontal(|ui| {
+        if ui
+            .button(iconed(ico::EYE_SLASH, Color32::from_gray(160), "Hide all"))
+            .clicked()
+        {
+            chans.iter_mut().for_each(|c| c.on = false);
+        }
+        if ui
+            .button(iconed(ico::PALETTE, VIOLET, "Shuffle colours"))
+            .on_hover_text("Give the visible channels the default colours, in a random order")
+            .clicked()
+        {
+            shuffle_colours(chans, ui.input(|i| i.time).to_bits());
+        }
+    });
     for (i, c) in chans.iter_mut().enumerate() {
-        let bins = hist.get(i);
+        let bins = hist.get(i).and_then(Option::as_ref);
+        let locked = many && full && !c.on;
         ui.horizontal(|ui| {
             // the eye wears the channel's own colour, so the list reads at a glance
             let t = c.cmap.tint().unwrap_or(c.color);
@@ -4279,13 +4447,15 @@ fn channels_ui(ui: &mut egui::Ui, chans: &mut [Channel], hist: &[[u32; 64]]) {
             } else {
                 iconed(ico::EYE_SLASH, Color32::from_gray(110), "")
             };
-            let r = ui
-                .selectable_label(c.on, eye)
-                .on_hover_text("Show this channel\n(alt-click to solo it)");
+            let r = ui.selectable_label(c.on, eye).on_hover_text(if locked {
+                format!("{MAX_CHANNELS} channels are on already: hide one first\n(alt-click to solo this one)")
+            } else {
+                "Show this channel\n(alt-click to solo it)".into()
+            });
             if r.clicked() {
                 if ui.input(|i| i.modifiers.alt) {
                     solo = Some(i);
-                } else {
+                } else if !locked {
                     c.on = !c.on;
                 }
             }
@@ -4300,6 +4470,9 @@ fn channels_ui(ui: &mut egui::Ui, chans: &mut [Channel], hist: &[[u32; 64]]) {
                 ui.add(egui::Label::new(name).truncate())
                     .on_hover_text(&c.label);
             });
+            if many && !c.on {
+                return;
+            }
             egui::ComboBox::from_id_salt(("cmap", i))
                 .width(78.0)
                 .selected_text(c.cmap.name())
@@ -4312,6 +4485,9 @@ fn channels_ui(ui: &mut egui::Ui, chans: &mut [Channel], hist: &[[u32; 64]]) {
                 ui.color_edit_button_rgb(&mut c.color);
             }
         });
+        if many && !c.on {
+            continue;
+        }
         // a label id is not an intensity, so a contrast window means nothing for it
         if c.cmap != Cmap::Labels {
             ui.horizontal(|ui| {
@@ -4334,8 +4510,29 @@ fn channels_ui(ui: &mut egui::Ui, chans: &mut [Channel], hist: &[[u32; 64]]) {
     if let Some(i) = solo {
         let alone = chans.iter().enumerate().all(|(j, c)| c.on == (j == i));
         for (j, c) in chans.iter_mut().enumerate() {
-            c.on = alone || j == i;
+            // all back on, as far as the shader has slots for
+            c.on = (alone && j < MAX_CHANNELS) || j == i;
         }
+    }
+}
+
+/// The default palette, shuffled, dealt out to the channels that are on — distinct
+/// colours as far as the palette goes. Label channels keep their colormap; the rest
+/// go to `Solid`, or the colour would not show.
+fn shuffle_colours(chans: &mut [Channel], seed: u64) {
+    let mut pal = ngff::FALLBACK;
+    // xorshift off the clock: no `rand` dependency for one shuffle
+    let mut x = seed | 1;
+    for i in (1..pal.len()).rev() {
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        pal.swap(i, (x % (i as u64 + 1)) as usize);
+    }
+    let on = chans.iter_mut().filter(|c| c.on && c.cmap != Cmap::Labels);
+    for (k, c) in on.enumerate() {
+        c.color = pal[k % pal.len()];
+        c.cmap = Cmap::Solid;
     }
 }
 
@@ -4592,6 +4789,32 @@ fn open_local_button(ui: &mut egui::Ui, _: &Sender<Store>, _: &egui::Context) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shuffled_colours_go_only_to_visible_channels_and_stay_distinct() {
+        let mut chans: Vec<Channel> = (0..8)
+            .map(|i| Channel {
+                label: String::new(),
+                color: [0.5; 3],
+                cmap: Cmap::Solid,
+                dmin: 0.0,
+                dmax: 1.0,
+                lo: 0.0,
+                hi: 1.0,
+                on: i % 2 == 0,
+            })
+            .collect();
+        shuffle_colours(&mut chans, 42);
+        let lit: Vec<_> = chans.iter().filter(|c| c.on).map(|c| c.color).collect();
+        assert!(lit.iter().all(|c| ngff::FALLBACK.contains(c)));
+        for (i, a) in lit.iter().enumerate() {
+            assert!(
+                !lit[i + 1..].contains(a),
+                "four channels, six colours: no repeats"
+            );
+        }
+        assert!(chans.iter().filter(|c| !c.on).all(|c| c.color == [0.5; 3]));
+    }
 
     /// Auto-contrast reads the 0.1/99.9 percentiles off the 64-bin histogram. The
     /// thing that breaks is the bin -> value mapping, so pin it: a spike at one bin
