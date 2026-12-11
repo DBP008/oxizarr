@@ -90,6 +90,31 @@ pub struct Tiff {
     /// Pixels per resolution unit, and the unit (1 none, 3 centimetre).
     res: (f64, u16),
     big: bool,
+    /// ImageJ's private `IJMetadata` blob on page 0, with its byte counts: the
+    /// channel LUTs, so Fiji opens a composite in the viewer's colours.
+    ij: Option<(Vec<u32>, Vec<u8>)>,
+}
+
+/// One channel's colour table, as ImageJ stores it: 256 reds, 256 greens, 256 blues.
+pub type Lut = [u8; 768];
+
+/// `IJMetadata` holding only LUTs. ImageJ's own layout (`TiffEncoder`): a header of
+/// the magic `IJIJ` and one (type, count) pair, then the tables; the counts tag says
+/// how long each piece is. Integers are in the file's byte order, which is ours.
+fn ij_luts(luts: &[Lut]) -> Option<(Vec<u32>, Vec<u8>)> {
+    if luts.is_empty() {
+        return None;
+    }
+    let mut b = vec![];
+    for v in [0x494a_494a_u32, 0x6c75_7473, luts.len() as u32] {
+        b.extend(v.to_le_bytes());
+    }
+    let mut counts = vec![b.len() as u32];
+    for l in luts {
+        b.extend(l);
+        counts.push(l.len() as u32);
+    }
+    Some((counts, b))
 }
 
 const PAD: usize = 8;
@@ -100,6 +125,7 @@ fn pad(n: usize) -> usize {
 impl Tiff {
     /// `classic_only` is for ImageJ, which reads its hyperstack layout from a classic
     /// TIFF only: past 4 GB that is refused rather than silently turned into BigTIFF.
+    /// `luts` is for ImageJ too, one per channel, and empty for anyone else.
     pub fn new(
         (w, h, spp): (usize, usize, usize),
         px: Px,
@@ -107,6 +133,7 @@ impl Tiff {
         desc: &str,
         res: (f64, u16),
         classic_only: bool,
+        luts: &[Lut],
     ) -> Result<Tiff, String> {
         let mut d = desc.as_bytes().to_vec();
         d.push(0);
@@ -119,6 +146,7 @@ impl Tiff {
             desc: d,
             res,
             big: false,
+            ij: ij_luts(luts),
         };
         if t.total() > u32::MAX as u64 - 4096 {
             if classic_only {
@@ -200,6 +228,7 @@ impl Tiff {
         const LONG: u16 = 4;
         const RATIONAL: u16 = 5;
         const ASCII: u16 = 2;
+        const BYTE: u16 = 1;
         const LONG8: u16 = 16;
         let short = |v: &[u16]| v.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<u8>>();
         let rational = |v: f64| {
@@ -252,6 +281,11 @@ impl Tiff {
             e.push((296, SHORT, 1, short(&[self.res.1])));
         }
         e.push((339, SHORT, self.spp, short(&vec![fmt; self.spp])));
+        if let (0, Some((counts, blob))) = (k, &self.ij) {
+            let c: Vec<u8> = counts.iter().flat_map(|x| x.to_le_bytes()).collect();
+            e.push((50838, LONG, counts.len(), c));
+            e.push((50839, BYTE, blob.len(), blob.clone()));
+        }
 
         let (cnt, ent, nxt, inline) = if self.big {
             (8, 20, 8, 8)
@@ -320,6 +354,8 @@ pub struct Meta {
     pub rgb: bool,
     /// Viewing settings, written as key/value pairs.
     pub notes: Vec<(String, String)>,
+    /// Per channel, the colours it is drawn in. Only ImageJ files carry them.
+    pub luts: Vec<Lut>,
 }
 
 impl Meta {
@@ -476,7 +512,7 @@ mod tests {
             .map(|k| Px::U16.encode(&(0..w * h).map(|i| (i * 100 + k) as f32).collect::<Vec<_>>()))
             .collect();
         for big in [false, true] {
-            let mut t = Tiff::new((w, h, 1), Px::U16, 3, "hello", (2.5, 3), false).unwrap();
+            let mut t = Tiff::new((w, h, 1), Px::U16, 3, "hello", (2.5, 3), false, &[]).unwrap();
             t.big = big;
             let (pages, desc) = read(&write(&t, &planes));
             assert_eq!(desc, "hello");
@@ -488,7 +524,7 @@ mod tests {
         }
         // an RGB page: three samples, and BitsPerSample out of line in a classic file
         let rgb: Vec<u8> = (0..7 * 2 * 3).map(|i| i as u8).collect();
-        let t = Tiff::new((7, 2, 3), Px::U8, 1, "", (0.0, 1), true).unwrap();
+        let t = Tiff::new((7, 2, 3), Px::U8, 1, "", (0.0, 1), true, &[]).unwrap();
         let (pages, _) = read(&write(&t, std::slice::from_ref(&rgb)));
         assert_eq!(pages[0], (7, 2, 3, rgb));
     }
@@ -496,9 +532,37 @@ mod tests {
     #[test]
     fn imagej_refuses_what_it_cannot_hold() {
         // 70k × 70k u8 is ~4.9 GB
-        assert!(Tiff::new((70_000, 70_000, 1), Px::U8, 1, "", (0.0, 1), true).is_err());
-        let t = Tiff::new((70_000, 70_000, 1), Px::U8, 1, "", (0.0, 1), false).unwrap();
+        assert!(Tiff::new((70_000, 70_000, 1), Px::U8, 1, "", (0.0, 1), true, &[]).is_err());
+        let t = Tiff::new((70_000, 70_000, 1), Px::U8, 1, "", (0.0, 1), false, &[]).unwrap();
         assert!(t.big);
+    }
+
+    /// The LUTs land in page 0's `IJMetadata`, in ImageJ's layout, and the pages
+    /// around them still read back.
+    #[test]
+    fn imagej_luts_ride_on_page_zero() {
+        use ::tiff::decoder::{ifd::Value, Decoder};
+        use ::tiff::tags::Tag;
+        let mut red = [0u8; 768];
+        (0..256).for_each(|i| red[i] = i as u8);
+        let green: Lut = std::array::from_fn(|i| if (256..512).contains(&i) { (i - 256) as u8 } else { 0 });
+        let t = Tiff::new((4, 3, 1), Px::U16, 2, "ImageJ=1.11a", (0.0, 1), true, &[red, green]).unwrap();
+        let planes = vec![vec![0u8; 24]; 2];
+        let b = write(&t, &planes);
+        assert_eq!(read(&b).0.len(), 2);
+        let mut d = Decoder::new(std::io::Cursor::new(&b)).unwrap();
+        let counts = match d.get_tag(Tag::Unknown(50838)).unwrap() {
+            Value::List(v) => v.into_iter().map(|x| x.into_u32().unwrap()).collect::<Vec<_>>(),
+            v => vec![v.into_u32().unwrap()],
+        };
+        assert_eq!(counts, [12, 768, 768]);
+        let blob: Vec<u8> = match d.get_tag(Tag::Unknown(50839)).unwrap() {
+            Value::List(v) => v.into_iter().map(|x| x.into_u8().unwrap()).collect(),
+            _ => panic!("IJMetadata is a byte list"),
+        };
+        assert_eq!(&blob[..8], b"JIJIstul", "magic and type, little-endian");
+        assert_eq!(&blob[12..12 + 768], &red[..]);
+        assert_eq!(&blob[12 + 768..], &green[..]);
     }
 
     #[test]

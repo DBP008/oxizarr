@@ -9,7 +9,7 @@
 use crate::app::{fmt, in_plane, rescale, um_per};
 use crate::ngff::{self, Cache, Chans, Cmap, Image, Roi, MAX_CHANNELS};
 use crate::store::{Sink, Store};
-use crate::tiff::{Meta, Px, Tiff};
+use crate::tiff::{Lut, Meta, Px, Tiff};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -50,6 +50,27 @@ impl Layer {
     }
 }
 
+/// An annotation as it is burnt into the RGB. Vertices are normalised, view order
+/// (z, y, x), like `app::Ann`'s; it lies on plane `v[0][axis]` at timepoint `t`.
+#[derive(Clone)]
+pub struct Mark {
+    pub v: Vec<[f32; 3]>,
+    pub axis: usize,
+    pub t: usize,
+    pub shape: Shape,
+    /// The outline's colour, and in its alpha the fill's strength: `Ann::col`.
+    pub col: [f32; 4],
+}
+
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Shape {
+    Point,
+    /// A line or a path: no inside, so no fill.
+    Open,
+    /// A polygon; rectangles and ellipses arrive as one.
+    Closed,
+}
+
 pub struct Job {
     /// File name stem.
     pub name: String,
@@ -72,6 +93,8 @@ pub struct Job {
     pub montage: bool,
     /// Crosshair thickness in pixels, and where it is (normalised, z/y/x).
     pub cross: Option<(usize, [f32; 3])>,
+    /// Annotations to burn into the RGB; each lands only on its own plane.
+    pub marks: Vec<Mark>,
     pub fmt: Format,
     pub cache: Arc<Mutex<Cache>>,
     /// The plane being loaded, 0..100, and how many planes are done.
@@ -138,47 +161,54 @@ fn hsv(h: f32, s: f32, v: f32) -> [f32; 3] {
     })
 }
 
-/// `colormap()` in `shader.wgsl`, coefficient for coefficient.
+/// The polynomial colormaps — viridis, plasma, inferno, magma, in `Cmap` order from
+/// `Viridis` — as `colormap()` in `shader.wgsl` has them. `colormaps_match_the_shader`
+/// reads that file and holds the two to each other.
+const POLY: [[[f32; 3]; 7]; 4] = [
+    [
+        [0.2777, 0.0054, 0.3341],
+        [0.1051, 1.4046, 1.3846],
+        [-0.3309, 0.2148, 0.0951],
+        [-4.6342, -5.7991, -19.3324],
+        [6.2283, 14.1799, 56.6906],
+        [4.7764, -13.7451, -65.3530],
+        [-5.4355, 4.6459, 26.3124],
+    ],
+    [
+        [0.0587, 0.0233, 0.5433],
+        [2.1765, 0.2384, 0.7540],
+        [-2.6895, -7.4559, 3.1108],
+        [6.1303, 42.3462, -28.5189],
+        [-11.1074, -82.6663, 60.1398],
+        [10.0231, 71.4136, -54.0722],
+        [-3.6587, -22.9315, 18.1919],
+    ],
+    [
+        [0.0002, 0.0017, -0.0195],
+        [0.1065, 0.5640, 3.9327],
+        [11.6025, -3.9729, -15.9424],
+        [-41.7040, 17.4364, 44.3541],
+        [77.1629, -33.4024, -81.8073],
+        [-71.3194, 32.6261, 73.2095],
+        [25.1311, -12.2427, -23.0703],
+    ],
+    [
+        [-0.0021, -0.0007, -0.0054],
+        [0.2517, 0.6775, 2.4940],
+        [8.3537, -3.5777, 0.3145],
+        [-27.6687, 14.2647, -13.6492],
+        [52.1761, -27.9436, 12.9442],
+        [-50.7685, 29.0466, 4.2342],
+        [18.6557, -11.4898, -5.6020],
+    ],
+];
+
+/// `colormap()` in `shader.wgsl`.
 fn colormap(m: Cmap, t: f32, solid: [f32; 3]) -> [f32; 3] {
-    let c: [[f32; 3]; 7] = match m {
+    let c = match m {
         Cmap::Gray => return [t; 3],
-        Cmap::Viridis => [
-            [0.2777, 0.0054, 0.3341],
-            [0.1051, 1.4046, 1.3846],
-            [-0.3309, 0.2148, 0.0951],
-            [-4.6342, -5.7991, -19.3324],
-            [6.2283, 14.1799, 56.6906],
-            [4.7764, -13.7451, -65.3530],
-            [-5.4355, 4.6459, 26.3124],
-        ],
-        Cmap::Plasma => [
-            [0.0587, 0.0233, 0.5433],
-            [2.1765, 0.2384, 0.7540],
-            [-2.6895, -7.4559, 3.1108],
-            [6.1303, 42.3462, -28.5189],
-            [-11.1074, -82.6663, 60.1398],
-            [10.0231, 71.4136, -54.0722],
-            [-3.6587, -22.9315, 18.1919],
-        ],
-        Cmap::Inferno => [
-            [0.0002, 0.0017, -0.0195],
-            [0.1065, 0.5640, 3.9327],
-            [11.6025, -3.9729, -15.9424],
-            [-41.7040, 17.4364, 44.3541],
-            [77.1629, -33.4024, -81.8073],
-            [-71.3194, 32.6261, 73.2095],
-            [25.1311, -12.2427, -23.0703],
-        ],
-        Cmap::Magma => [
-            [-0.0021, -0.0007, -0.0054],
-            [0.2517, 0.6775, 2.4940],
-            [8.3537, -3.5777, 0.3145],
-            [-27.6687, 14.2647, -13.6492],
-            [52.1761, -27.9436, 12.9442],
-            [-50.7685, 29.0466, 4.2342],
-            [18.6557, -11.4898, -5.6020],
-        ],
         Cmap::Solid | Cmap::Labels => return solid.map(|x| x * t),
+        _ => &POLY[m as usize - Cmap::Viridis as usize],
     };
     [0, 1, 2].map(|i| {
         let mut r = c[6][i];
@@ -187,6 +217,27 @@ fn colormap(m: Cmap, t: f32, solid: [f32; 3]) -> [f32; 3] {
         }
         r.clamp(0.0, 1.0)
     })
+}
+
+/// A channel's look as an ImageJ LUT: the display window maps onto its 256 entries,
+/// so bending them by `gamma` is what makes Fiji show what the screen shows. A labels
+/// channel gets the id colours, which match while the window is the ids' own range.
+pub fn lut(c: Chan, gamma: f32) -> Lut {
+    let mut l = [0u8; 768];
+    for i in 0..256 {
+        let rgb = if c.cmap == Cmap::Labels {
+            match i {
+                0 => [0.0; 3],
+                _ => hsv((i as f32 * 0.618_034).fract(), 0.72, 1.0),
+            }
+        } else {
+            colormap(c.cmap, (i as f32 / 255.0).powf(gamma), c.color)
+        };
+        for (k, v) in rgb.into_iter().enumerate() {
+            l[k * 256 + i] = (v.clamp(0.0, 1.0) * 255.0).round() as u8;
+        }
+    }
+    l
 }
 
 /// The scale bar's length: the round number (1, 2, 5 × 10ⁿ) nearest `raw`.
@@ -229,6 +280,83 @@ impl Rgb {
         for j in y..(y + h).min(self.h) {
             for i in x..(x + w).min(self.w) {
                 self.blend(i, j, c, a);
+            }
+        }
+    }
+
+    /// Blends `c` at the strength `alpha(d)` gives into every pixel whose centre is
+    /// `d` from the segment `a`–`b`, within `r` of it. A point is a segment of one.
+    fn stamp(&mut self, a: [f32; 2], b: [f32; 2], r: f32, c: [f32; 3], alpha: impl Fn(f32) -> Option<f32>) {
+        let lo = |i: usize| (a[i].min(b[i]) - r).floor().max(0.0) as usize;
+        let hi = |i: usize, n: usize| ((a[i].max(b[i]) + r).ceil().max(0.0) as usize).min(n);
+        let (ab, len2) = ([b[0] - a[0], b[1] - a[1]], (b[0] - a[0]).powi(2) + (b[1] - a[1]).powi(2));
+        for y in lo(1)..hi(1, self.h) {
+            for x in lo(0)..hi(0, self.w) {
+                let q = [x as f32 + 0.5 - a[0], y as f32 + 0.5 - a[1]];
+                let s = if len2 > 0.0 {
+                    ((q[0] * ab[0] + q[1] * ab[1]) / len2).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let d = (q[0] - s * ab[0]).hypot(q[1] - s * ab[1]);
+                if let Some(k) = alpha(d) {
+                    self.blend(x, y, c, k);
+                }
+            }
+        }
+    }
+
+    /// Fills a polygon by even-odd scanlines through pixel centres: the same inside
+    /// as `app::inside`, so a self-crossing outline fills as it is picked.
+    fn fill_poly(&mut self, p: &[[f32; 2]], c: [f32; 3], a: f32) {
+        let ys = p.iter().map(|q| q[1]);
+        let y0 = ys.clone().fold(f32::INFINITY, f32::min).floor().max(0.0) as usize;
+        let y1 = (ys.fold(f32::NEG_INFINITY, f32::max).ceil().max(0.0) as usize).min(self.h);
+        let mut xs = vec![];
+        for y in y0..y1 {
+            let yc = y as f32 + 0.5;
+            xs.clear();
+            for i in 0..p.len() {
+                let (a, b) = (p[i], p[(i + 1) % p.len()]);
+                if (a[1] > yc) != (b[1] > yc) {
+                    xs.push(a[0] + (yc - a[1]) * (b[0] - a[0]) / (b[1] - a[1]));
+                }
+            }
+            xs.sort_by(f32::total_cmp);
+            for s in xs.chunks_exact(2) {
+                // the pixels whose centre x + 0.5 lies in [s0, s1)
+                let lo = (s[0] - 0.5).ceil().max(0.0) as usize;
+                let hi = ((s[1] - 0.5).ceil().max(0.0) as usize).min(self.w);
+                for x in lo..hi {
+                    self.blend(x, y, c, a);
+                }
+            }
+        }
+    }
+
+    /// Burns an annotation in, as `app::Doc::ann_draw` paints it: the fill at the
+    /// colour's alpha, then an opaque outline `lw` wide. `p` is in this image's pixels.
+    pub fn mark(&mut self, p: &[[f32; 2]], shape: Shape, col: [f32; 4], lw: f32) {
+        let (c, a, r) = ([col[0], col[1], col[2]], col[3], lw / 2.0);
+        let line = |d: f32| (d <= r).then_some(1.0);
+        match shape {
+            Shape::Point => {
+                let rad = 3.0 * lw;
+                self.stamp(p[0], p[0], rad, c, |d| (d <= rad && a > 0.0).then_some(a));
+                self.stamp(p[0], p[0], rad + r, c, |d| ((d - rad).abs() <= r).then_some(1.0));
+            }
+            Shape::Open => {
+                for w in p.windows(2) {
+                    self.stamp(w[0], w[1], r, c, line);
+                }
+            }
+            Shape::Closed => {
+                if a > 0.0 {
+                    self.fill_poly(p, c, a);
+                }
+                for i in 0..p.len() {
+                    self.stamp(p[i], p[(i + 1) % p.len()], r, c, line);
+                }
             }
         }
     }
@@ -477,6 +605,7 @@ async fn open(name: &str, m: &Meta, spp: usize, pages: usize, f: Format) -> Resu
         &desc,
         res,
         f == Format::ImageJ,
+        if f == Format::ImageJ { &m.luts } else { &[] },
     )?;
     let mut sink = Sink::open(name).await?;
     if sink.in_memory() && tiff.total() > MEM_BUDGET {
@@ -566,6 +695,25 @@ pub async fn run(job: Job) -> Result<String, String> {
             .collect(),
         rgb,
         notes: notes.to_vec(),
+        luts: match rgb {
+            true => vec![],
+            false => job.raw_ch.iter().map(|&c| lut(l.chans[c], l.gamma)).collect(),
+        },
+    };
+    // the annotations on one exported plane, in that plane's pixels
+    let burn = |im: &mut Rgb, axis: usize, bx: [[usize; 2]; 3], t: usize| {
+        let dims = img.dims(level);
+        let (ha, va) = in_plane(axis);
+        let n = 2 - axis;
+        let lw = (im.w.max(im.h) as f32 / 500.0).max(1.5);
+        let px = |v: &[f32; 3], a: usize| v[a] * dims[2 - a] as f32 - bx[2 - a][0] as f32;
+        for m in &job.marks {
+            let on = m.v.first().is_some_and(|v| (v[axis] * dims[n] as f32) as usize == bx[n][0]);
+            if m.axis == axis && m.t == t && on {
+                let p: Vec<[f32; 2]> = m.v.iter().map(|v| [px(v, ha), px(v, va)]).collect();
+                im.mark(&p, m.shape, m.col, lw);
+            }
+        }
     };
     let (tag, f) = (ext(job.fmt), job.fmt);
     let mut wrote = vec![];
@@ -622,6 +770,7 @@ pub async fn run(job: Job) -> Result<String, String> {
                     for &(ov, lv) in &overlays {
                         render(&mut im, ov, lv, 0, bx, t, &job).await?;
                     }
+                    burn(&mut im, 0, bx, t);
                     if job.scalebar {
                         im.scale_bar(vox[2] as f64, &unit);
                     }
@@ -686,6 +835,7 @@ pub async fn run(job: Job) -> Result<String, String> {
                 for &(ov, lv) in &overlays {
                     render(&mut im, ov, lv, axis, bx, job.t, &job).await?;
                 }
+                burn(&mut im, axis, bx, job.t);
                 if let Some((th, at)) = job.cross {
                     let dims = img.dims(level);
                     let at_px = |a: usize| {
@@ -804,6 +954,52 @@ mod tests {
         assert_eq!(shade(&[(l, 7.0)], 1.0, true)[3], 1.0);
     }
 
+    /// The coefficients in `shader.wgsl`'s `colormap()`, in case order, are `POLY`:
+    /// the screen and the export cannot drift apart without this failing.
+    #[test]
+    fn colormaps_match_the_shader() {
+        let src = include_str!("shader.wgsl");
+        let body = &src[src.find("fn colormap(").unwrap()..];
+        let body = &body[..body.find("\n}\n").unwrap()];
+        let theirs: Vec<f32> = body
+            .split("vec3<f32>(")
+            .skip(1)
+            .filter_map(|v| {
+                let xs: Vec<f32> = v[..v.find(')')?]
+                    .split(',')
+                    .map(|x| x.trim().parse().ok())
+                    .collect::<Option<_>>()?;
+                (xs.len() == 3).then_some(xs)
+            })
+            .flatten()
+            .collect();
+        let ours: Vec<f32> = POLY.iter().flatten().flatten().copied().collect();
+        assert_eq!(theirs, ours);
+    }
+
+    /// A filled square takes the pixels whose centres it holds, at the fill's alpha,
+    /// with an opaque outline on its edge; a point is a disc; nothing strays outside.
+    #[test]
+    fn marks_burn_in_where_they_were_drawn() {
+        let mut im = Rgb::new(30, 30);
+        let sq = [[5.0, 5.0], [15.0, 5.0], [15.0, 15.0], [5.0, 15.0]];
+        im.mark(&sq, Shape::Closed, [1.0, 0.0, 0.0, 0.5], 1.5);
+        let red = |im: &Rgb, x: usize, y: usize| im.px[(y * im.w + x) * 3];
+        assert_eq!(red(&im, 10, 10), 128, "inside: the fill's alpha");
+        assert_eq!(red(&im, 5, 10), 255, "on the edge: the outline");
+        assert_eq!(red(&im, 3, 10), 0, "outside");
+        assert_eq!(red(&im, 16, 16), 0, "past the corner");
+        // an unfilled shape is outline only
+        let mut im = Rgb::new(30, 30);
+        im.mark(&sq, Shape::Closed, [1.0, 0.0, 0.0, 0.0], 1.5);
+        assert_eq!((red(&im, 10, 10), red(&im, 14, 10)), (0, 255));
+        // a point at (20, 20): its ring at 3 lw, nothing far off
+        let mut im = Rgb::new(30, 30);
+        im.mark(&[[20.0, 20.0]], Shape::Point, [1.0, 0.0, 0.0, 0.0], 1.0);
+        assert_eq!(red(&im, 22, 19), 255);
+        assert_eq!(red(&im, 26, 20), 0);
+    }
+
     #[test]
     fn scale_bar_lands_on_a_nice_length() {
         assert_eq!(nice(130.0), 100.0);
@@ -869,6 +1065,16 @@ mod tests {
             scalebar: true,
             montage: true,
             cross: Some((2, [0.5; 3])),
+            // a solid green square on the XY plane being exported, and nowhere else
+            marks: vec![Mark {
+                v: [[0.25, 0.25], [0.75, 0.25], [0.75, 0.75], [0.25, 0.75]]
+                    .map(|[y, x]| [(zc as f32 + 0.5) / d[2] as f32, y, x])
+                    .to_vec(),
+                axis: 0,
+                t: 0,
+                shape: Shape::Closed,
+                col: [0.0, 1.0, 0.0, 1.0],
+            }],
             fmt,
             cache: Arc::new(Mutex::new(Cache::default())),
             progress: Arc::default(),
@@ -905,6 +1111,22 @@ mod tests {
         ] {
             assert!(dir.join(&f).exists(), "{f}: {msg}");
         }
+        // the mark is on XY, off the crosshair at 0.5; the ZY plane never sees it
+        let rgb = |p: &str| {
+            let f = std::fs::File::open(dir.join(p)).unwrap();
+            let mut r = ::png::Decoder::new(std::io::BufReader::new(f)).read_info().unwrap();
+            let mut v = vec![0; r.output_buffer_size().unwrap()];
+            let i = r.next_frame(&mut v).unwrap();
+            (i.width as usize, v)
+        };
+        let (w, xy) = rgb(&format!("t_t0_z{zc}_XY_rgb.png"));
+        let at = |x: usize, y: usize| (y * w + x) * 3;
+        let i = at(d[0] * 2 / 5, d[1] * 2 / 5);
+        assert_eq!(xy[i..i + 3], [0, 255, 0], "inside the mark");
+        let i = at(d[0] / 10, d[1] / 10);
+        assert_ne!(xy[i..i + 3], [0, 255, 0], "outside it");
+        let (_, zy) = rgb(&format!("t_t0_x{}_ZY_rgb.png", d[0] / 2));
+        assert!(!zy.chunks(3).any(|p| p == [0, 255, 0]), "another plane");
 
         let cube = Some(([1, 4], [0, 1]));
         let msg = pollster::block_on(run(job(Format::ImageJ, cube, vec![(0, full(0))]))).unwrap();

@@ -1147,13 +1147,16 @@ impl Doc {
             rect,
             self.callback(3, u),
         ));
-        ui.painter().text(
+        // the hint is painted on the canvas, so a screenshot would keep it
+        let shooting = ui.ctx().data(|d| d.get_temp(shooting())).unwrap_or(false);
+        if !shooting { ui.painter().text(
             rect.left_top() + Vec2::new(8.0, 6.0),
             egui::Align2::LEFT_TOP,
             format!("3D {} — drag to orbit, scroll to zoom", RAYS[self.ray]),
             egui::FontId::monospace(12.0),
             Color32::from_gray(190),
         );
+        }
         touched
     }
 
@@ -3121,6 +3124,8 @@ struct ExportUi {
     montage: bool,
     cross: bool,
     thick: usize,
+    /// Burn the annotations into the RGB.
+    anns: bool,
     /// Datacube ranges, at `level` for z: half-open.
     z: [usize; 2],
     t: [usize; 2],
@@ -3157,6 +3162,7 @@ impl Default for ExportUi {
             montage: true,
             cross: true,
             thick: 1,
+            anns: true,
             z: [0, 1],
             t: [0, 1],
             ch: vec![],
@@ -4343,6 +4349,52 @@ fn export_box(d: &Doc, img: &Image, axis: usize, level: usize, crop: bool) -> [[
     b
 }
 
+/// An annotation as the exporter burns it in. Rectangles and ellipses become the
+/// outlines `ann_draw` paints for them, spanning their vertices' box in the plane.
+fn mark_of(a: &Ann) -> export::Mark {
+    use export::Shape::{Closed, Open, Point};
+    let (ha, va) = in_plane(a.axis);
+    let span = |k: usize| {
+        let it = a.v.iter().map(|v| v[k]);
+        (it.clone().fold(f32::INFINITY, f32::min), it.fold(f32::NEG_INFINITY, f32::max))
+    };
+    let ((x0, x1), (y0, y1)) = (span(ha), span(va));
+    let at = |h: f32, v: f32| {
+        let mut p = a.v[0];
+        p[ha] = h;
+        p[va] = v;
+        p
+    };
+    let (shape, v) = match a.kind {
+        Kind::Point => (Point, a.v.clone()),
+        Kind::Line => (Open, vec![a.v[0], a.v[a.v.len() - 1]]),
+        Kind::Path | Kind::Pencil => (Open, a.v.clone()),
+        Kind::Rect => (Closed, vec![at(x0, y0), at(x1, y0), at(x1, y1), at(x0, y1)]),
+        Kind::Ellipse => {
+            let (c, r) = (((x0 + x1) / 2.0, (y0 + y1) / 2.0), ((x1 - x0) / 2.0, (y1 - y0) / 2.0));
+            let ring = (0..96).map(|k| {
+                let th = k as f32 * std::f32::consts::TAU / 96.0;
+                at(c.0 + r.0 * th.cos(), c.1 + r.1 * th.sin())
+            });
+            (Closed, ring.collect())
+        }
+        Kind::Polygon | Kind::Wand => (Closed, a.v.clone()),
+    };
+    let [r, g, b, al] = a.col.to_srgba_unmultiplied();
+    export::Mark {
+        v,
+        axis: a.axis,
+        t: a.t,
+        shape,
+        col: [r, g, b, al].map(|c| c as f32 / 255.0),
+    }
+}
+
+/// Set while a 3D screenshot is pending, so the frame it captures has no hint text.
+fn shooting() -> egui::Id {
+    egui::Id::new("oxizarr-shooting")
+}
+
 fn layer_of(d: &Doc) -> Option<export::Layer> {
     let img = d.img.clone()?;
     Some(export::Layer {
@@ -4507,6 +4559,13 @@ impl App {
             e.rgb || (ortho && e.montage),
             egui::Checkbox::new(&mut e.scalebar, "Scale bar on the RGB"),
         );
+        if !d.anns.is_empty() {
+            ui.add_enabled(
+                e.rgb || (ortho && e.montage),
+                egui::Checkbox::new(&mut e.anns, "Annotations on the RGB"),
+            )
+            .on_hover_text("Each on its own plane and timepoint; labels are not drawn");
+        }
         if ortho && !e.cube {
             ui.checkbox(&mut e.montage, "Montage of the three views");
             ui.horizontal(|ui| {
@@ -4623,6 +4682,10 @@ impl App {
             scalebar: e.scalebar,
             montage: ortho && e.montage,
             cross: (ortho && e.cross).then_some((e.thick, d.cross)),
+            marks: match e.anns {
+                true => d.anns.iter().map(mark_of).collect(),
+                false => vec![],
+            },
             fmt: e.fmt,
             cache: self.cache.clone(),
             progress: Arc::new(AtomicU32::new(0)),
@@ -4695,6 +4758,9 @@ impl eframe::App for App {
         self.keys(ctx);
         self.dropped(ctx);
         self.top_bar(root);
+        // after the top bar, which is where a 3D shot is asked for, and before the
+        // canvas, which is what `volume_view` reads it in
+        ctx.data_mut(|d| d.insert_temp(shooting(), self.export.shooting));
         self.dev_panel(ctx);
         self.help_panel(ctx);
 
