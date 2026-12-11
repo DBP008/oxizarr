@@ -3135,7 +3135,7 @@ impl App {
             active: 0,
             next_id: 0,
             gen: 0,
-            url: "https://uk1s3.embassy.ebi.ac.uk/idr/zarr/v0.4/idr0062A/6001240.zarr".into(),
+            url: String::new(),
             show_side: true,
             dev: false,
             help: false,
