@@ -513,6 +513,7 @@ async fn render(
     bx: [[usize; 2]; 3],
     t: usize,
     job: &Job,
+    over: bool,
 ) -> Result<(), String> {
     let on = l.on();
     if on.is_empty() {
@@ -526,7 +527,9 @@ async fn render(
             px.clear();
             px.extend(on.iter().zip(&vals).map(|(&c, v)| (l.chans[c], v[i])));
             let s = shade(&px, l.gamma, l.img.is_label);
-            img.blend(x, y, [s[0], s[1], s[2]], s[3] * l.opacity);
+            // the screen's opaque pass writes alpha 1; only an overlay blends by coverage
+            let a = if over { s[3] * l.opacity } else { 1.0 };
+            img.blend(x, y, [s[0], s[1], s[2]], a);
         }
     }
     Ok(())
@@ -766,9 +769,9 @@ pub async fn run(job: Job) -> Result<String, String> {
                 }
                 if job.rgb {
                     let mut im = Rgb::new(w, h);
-                    render(&mut im, l, level, 0, bx, t, &job).await?;
+                    render(&mut im, l, level, 0, bx, t, &job, false).await?;
                     for &(ov, lv) in &overlays {
-                        render(&mut im, ov, lv, 0, bx, t, &job).await?;
+                        render(&mut im, ov, lv, 0, bx, t, &job, true).await?;
                     }
                     burn(&mut im, 0, bx, t);
                     if job.scalebar {
@@ -831,9 +834,9 @@ pub async fn run(job: Job) -> Result<String, String> {
             }
             if job.rgb || job.montage {
                 let mut im = Rgb::new(w, h);
-                render(&mut im, l, level, axis, bx, job.t, &job).await?;
+                render(&mut im, l, level, axis, bx, job.t, &job, false).await?;
                 for &(ov, lv) in &overlays {
-                    render(&mut im, ov, lv, axis, bx, job.t, &job).await?;
+                    render(&mut im, ov, lv, axis, bx, job.t, &job, true).await?;
                 }
                 burn(&mut im, axis, bx, job.t);
                 if let Some((th, at)) = job.cross {
