@@ -77,18 +77,34 @@ fn unshuffle(src: &[u8], elem: usize) -> Vec<u8> {
 /// Undo blosc's bit shuffle: the forward pass is a full bit transpose of the block,
 /// writing bit `B` of every element consecutively (`out_bit = B * n + i`), LSB first.
 /// Callers must check `n % 8 == 0`; blosc leaves such blocks untouched.
-// ponytail: naive bit loop, ~2 ms per 256 KB chunk. Vectorise if profiling says so.
+// Eight elements at a time: byte column `j` of eight consecutive elements is the
+// 8x8 bit matrix whose rows are bit-planes `8j..8j+8` at that group, so one u64
+// transpose replaces 64 single-bit moves (~10x the old per-bit loop).
 fn bitunshuffle(src: &[u8], elem: usize) -> Vec<u8> {
     let n = src.len() / elem;
+    let g = n / 8; // callers guarantee n % 8 == 0; bytes per bit-plane
     let mut out = vec![0u8; src.len()];
-    for b in 0..elem * 8 {
-        let base = b * n;
-        for i in 0..n {
-            let s = base + i;
-            out[i * elem + (b >> 3)] |= ((src[s >> 3] >> (s & 7)) & 1) << (b & 7);
+    for j in 0..elem {
+        let planes: [&[u8]; 8] = std::array::from_fn(|k| &src[(8 * j + k) * g..][..g]);
+        for gi in 0..g {
+            let x = u64::from_le_bytes(std::array::from_fn(|k| planes[k][gi]));
+            let r = transpose8(x).to_le_bytes();
+            for (m, &v) in r.iter().enumerate() {
+                out[(gi * 8 + m) * elem + j] = v;
+            }
         }
     }
     out
+}
+
+/// Transpose of an 8x8 bit matrix (byte = row, LSB = column 0).
+fn transpose8(mut x: u64) -> u64 {
+    let mut t = (x ^ (x >> 7)) & 0x00AA_00AA_00AA_00AA;
+    x ^= t ^ (t << 7);
+    t = (x ^ (x >> 14)) & 0x0000_CCCC_0000_CCCC;
+    x ^= t ^ (t << 14);
+    t = (x ^ (x >> 28)) & 0x0000_0000_F0F0_F0F0;
+    x ^ t ^ (t << 28)
 }
 
 /// blosc1 container (the format numcodecs/blosc writes, and zarr v3's `blosc` codec).
@@ -198,5 +214,68 @@ mod tests {
             shuf[n * elem..].copy_from_slice(&src[n * elem..]); // the ragged tail
             assert_eq!(super::unshuffle(&shuf, elem), src, "typesize {elem}");
         }
+    }
+
+    /// The bit-at-a-time definition of the transpose, kept as the oracle for the
+    /// word-at-a-time `bitunshuffle`.
+    fn bitunshuffle_ref(src: &[u8], elem: usize) -> Vec<u8> {
+        let n = src.len() / elem;
+        let mut out = vec![0u8; src.len()];
+        for b in 0..elem * 8 {
+            for i in 0..n {
+                let s = b * n + i;
+                out[i * elem + (b >> 3)] |= ((src[s >> 3] >> (s & 7)) & 1) << (b & 7);
+            }
+        }
+        out
+    }
+
+    #[test]
+    fn bitunshuffle_matches_the_bit_definition() {
+        for elem in [1usize, 2, 3, 4, 8] {
+            for n in [8usize, 16, 24, 1000, 4096] {
+                let src: Vec<u8> = (0..n * elem)
+                    .map(|i| (i as u32).wrapping_mul(2654435761) as u8 ^ (i >> 3) as u8)
+                    .collect();
+                assert_eq!(super::bitunshuffle(&src, elem), bitunshuffle_ref(&src, elem), "elem {elem} n {n}");
+            }
+        }
+    }
+
+    /// Stopwatch, not an assertion: `BENCH_SHARD=<shard file> cargo test --release
+    /// chunk_stopwatch -- --ignored --nocapture` times one real inner chunk.
+    #[test]
+    #[ignore = "needs BENCH_SHARD"]
+    fn chunk_stopwatch() {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = std::fs::File::open(std::env::var("BENCH_SHARD").unwrap()).unwrap();
+        let len = f.seek(SeekFrom::End(0)).unwrap();
+        let n: u64 = std::env::var("BENCH_INNER").map_or(128, |v| v.parse().unwrap());
+        let mut idx = vec![0u8; (n * 16 + 4) as usize];
+        f.seek(SeekFrom::Start(len - idx.len() as u64)).unwrap();
+        f.read_exact(&mut idx).unwrap();
+        let (mut off, mut sz) = (0, 0);
+        for k in 0..n as usize {
+            let o = u64::from_le_bytes(idx[k * 16..k * 16 + 8].try_into().unwrap());
+            let l = u64::from_le_bytes(idx[k * 16 + 8..k * 16 + 16].try_into().unwrap());
+            if l > sz {
+                (off, sz) = (o, l);
+            }
+        }
+        let mut raw = vec![0u8; sz as usize];
+        f.seek(SeekFrom::Start(off)).unwrap();
+        f.read_exact(&mut raw).unwrap();
+        println!("chunk {} B compressed, flags {:#x}, typesize {}", raw.len(), raw[2], raw[3]);
+        let t = std::time::Instant::now();
+        let mut out = vec![];
+        for _ in 0..10 {
+            out = super::blosc(&raw).unwrap();
+        }
+        println!("blosc  {:?} per chunk ({} B out)", t.elapsed() / 10, out.len());
+        let t = std::time::Instant::now();
+        for _ in 0..10 {
+            std::hint::black_box(super::bitunshuffle(&out, 2));
+        }
+        println!("bitunshuffle alone {:?} per chunk", t.elapsed() / 10);
     }
 }

@@ -727,6 +727,10 @@ groups (`blosc_internal_bitshuffle`). Applying it anyway corrupts the tail block
 **Bitshuffle is a plain full bit transpose**, LSB-first: `out_bit = B * n + i` for bit
 `B` of element `i`. Derived empirically against the reference; the three-step
 `trans_byte_elem → trans_bit_byte → trans_bitrow_eight` composition reduces to it.
+`bitunshuffle` does it eight elements per `u64` (an 8x8 bit-matrix transpose): on a real
+LSFM chunk (1 MB uint16, bitshuffle+zstd) the old per-bit loop was 8.7 ms of a 13.2 ms
+decode, now 0.9 ms of 4.9 ms. `codec::chunk_stopwatch` (`BENCH_SHARD=<shard file>`)
+times one chunk; `loader_stopwatch` takes a local path in `BENCH_STORE`.
 
 **Chunk shapes can exceed the array.** Some IDR v0.5 arrays are 64×64 with a 2048×2048
 chunk. `Array::clipped()` gives the in-bounds box and `decode` only materialises that —
@@ -791,6 +795,7 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | test | pins |
 | --- | --- |
 | `codec::unshuffle_inverts_the_shuffle` | the byte shuffle at typesizes 2/3/4/8, ragged tail included |
+| `codec::bitunshuffle_matches_the_bit_definition` | the 8x8-transpose `bitunshuffle` equals the one-bit-at-a-time definition at typesizes 1/2/3/4/8 |
 | `zarr::blosc_zstd_bitshuffle_roundtrip` | zstd + bitshuffle against a 361-byte **c-blosc** encoding, inline in the test |
 | `zarr::sharding_indexed` | a hand-built shard with an empty inner chunk, a partial read of one inner chunk against the whole-shard decode, and a strided want reaching only the inner chunks holding a sample |
 | `ngff::chunk_ids_skips_the_chunks_a_step_jumps_over` | a `zstep` skips whole chunks, and its phase is the ROI's origin |
@@ -886,7 +891,6 @@ Each `ponytail:` in the source, in one line (`wand_in` carries two):
 | --- | --- |
 | `ngff.rs` `Lru::insert` | eviction sorts every key on overflow instead of keeping an intrusive list |
 | `ngff.rs` `fetch_chunk` | fixed 64 KB bridge between inner-chunk spans; tune it if the Dev panel shows request storms |
-| `codec.rs` `bitunshuffle` | scalar bit loop, ~2 ms per 256 KB chunk |
 | `shader.wgsl` | the isosurface field is `textureLoad`, so the surface and its normals are nearest-sampled |
 | `app.rs` `ear_clip` | O(n²), no hole support — a traced region runs to hundreds of vertices |
 | `app.rs` `blur_ring` | one Gaussian pass plus an area-restoring scale, not Taubin's λ\|μ |
