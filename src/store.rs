@@ -161,6 +161,185 @@ pub mod wasm_fs {
     }
 }
 
+/// Where an export goes, written front to back a piece at a time.
+///
+/// Natively a file in the working directory. In the browser (Chrome/Edge), a file in
+/// a folder the user picks once per session (`export_dir`), written as it streams —
+/// one picker for however many files an export makes, where a save dialog per file
+/// would ask seven times for an Ortho export, and lose the click after the first.
+/// Without that API, bytes held in memory and handed out as a download.
+pub enum Sink {
+    #[cfg(not(target_arch = "wasm32"))]
+    File(std::io::BufWriter<std::fs::File>, String),
+    #[cfg(target_arch = "wasm32")]
+    Stream(web_sys::FileSystemWritableFileStream, String),
+    #[cfg(target_arch = "wasm32")]
+    Mem(Vec<u8>, String),
+}
+
+#[cfg(target_arch = "wasm32")]
+thread_local!(static EXPORT_DIR: std::cell::RefCell<Option<web_sys::FileSystemDirectoryHandle>> =
+    const { std::cell::RefCell::new(None) });
+
+/// Can an export stream to disk? Natively always; in the browser only with the File
+/// System Access API.
+pub fn can_stream() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        wasm_fs::supported()
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    true
+}
+
+/// Asks for the folder exports stream into, the first time only. `false` if the
+/// user cancelled it — then this export falls back to downloads. A no-op natively.
+pub async fn export_dir() -> bool {
+    #[cfg(target_arch = "wasm32")]
+    {
+        use wasm_bindgen::JsCast;
+        if !can_stream() {
+            return false;
+        }
+        if EXPORT_DIR.with(|d| d.borrow().is_some()) {
+            return true;
+        }
+        let Some(w) = web_sys::window() else {
+            return false;
+        };
+        let o = web_sys::DirectoryPickerOptions::new();
+        o.set_id("oxizarr-export");
+        o.set_mode(web_sys::FileSystemPermissionMode::Readwrite);
+        let Ok(p) = w.show_directory_picker_with_options(&o) else {
+            return false;
+        };
+        let Ok(h) = wasm_bindgen_futures::JsFuture::from(p).await else {
+            return false;
+        };
+        let Ok(h) = h.dyn_into::<web_sys::FileSystemDirectoryHandle>() else {
+            return false;
+        };
+        EXPORT_DIR.with(|d| *d.borrow_mut() = Some(h));
+        true
+    }
+    #[cfg(not(target_arch = "wasm32"))]
+    true
+}
+
+impl Sink {
+    pub async fn open(name: &str) -> Result<Sink, String> {
+        #[cfg(not(target_arch = "wasm32"))]
+        {
+            let f = std::fs::File::create(name).map_err(|e| format!("{name}: {e}"))?;
+            let p =
+                std::fs::canonicalize(name).map_or(name.to_string(), |p| p.display().to_string());
+            Ok(Sink::File(std::io::BufWriter::with_capacity(8 << 20, f), p))
+        }
+        #[cfg(target_arch = "wasm32")]
+        {
+            use wasm_bindgen::JsCast;
+            use wasm_bindgen_futures::JsFuture;
+            let Some(dir) = EXPORT_DIR.with(|d| d.borrow().clone()) else {
+                return Ok(Sink::Mem(vec![], name.to_string()));
+            };
+            let o = web_sys::FileSystemGetFileOptions::new();
+            o.set_create(true);
+            let h = JsFuture::from(dir.get_file_handle_with_options(name, &o))
+                .await
+                .map_err(js_err)?;
+            let h: web_sys::FileSystemFileHandle = h.dyn_into().map_err(js_err)?;
+            let s = JsFuture::from(h.create_writable()).await.map_err(js_err)?;
+            Ok(Sink::Stream(
+                s.dyn_into().map_err(js_err)?,
+                format!("{}/{name}", dir.name()),
+            ))
+        }
+    }
+
+    /// True when every byte written is held in memory until `finish`.
+    pub fn in_memory(&self) -> bool {
+        #[cfg(target_arch = "wasm32")]
+        {
+            matches!(self, Sink::Mem(..))
+        }
+        #[cfg(not(target_arch = "wasm32"))]
+        false
+    }
+
+    pub async fn write(&mut self, b: &[u8]) -> Result<(), String> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Sink::File(f, _) => std::io::Write::write_all(f, b).map_err(|e| e.to_string()),
+            #[cfg(target_arch = "wasm32")]
+            Sink::Stream(s, _) => {
+                // a copy, not a view: the write is async, and a `memory.grow` meanwhile
+                // would detach a view into wasm memory
+                let a = js_sys::Uint8Array::from(b);
+                let p = s.write_with_js_u8_array(&a).map_err(js_err)?;
+                wasm_bindgen_futures::JsFuture::from(p)
+                    .await
+                    .map_err(js_err)?;
+                Ok(())
+            }
+            #[cfg(target_arch = "wasm32")]
+            Sink::Mem(v, _) => {
+                v.extend_from_slice(b);
+                Ok(())
+            }
+        }
+    }
+
+    /// Closes the file, or hands the bytes to the browser as a download. Returns
+    /// where it went.
+    pub async fn finish(self) -> Result<String, String> {
+        match self {
+            #[cfg(not(target_arch = "wasm32"))]
+            Sink::File(mut f, p) => {
+                std::io::Write::flush(&mut f).map_err(|e| e.to_string())?;
+                Ok(p)
+            }
+            #[cfg(target_arch = "wasm32")]
+            Sink::Stream(s, n) => {
+                wasm_bindgen_futures::JsFuture::from(s.close())
+                    .await
+                    .map_err(js_err)?;
+                Ok(n)
+            }
+            #[cfg(target_arch = "wasm32")]
+            Sink::Mem(v, n) => {
+                use wasm_bindgen::JsCast;
+                let parts = js_sys::Array::of1(&js_sys::Uint8Array::from(&v[..]));
+                drop(v);
+                let o = web_sys::BlobPropertyBag::new();
+                o.set_type("image/tiff");
+                let blob = web_sys::Blob::new_with_u8_array_sequence_and_options(&parts, &o)
+                    .map_err(js_err)?;
+                let url = web_sys::Url::create_object_url_with_blob(&blob).map_err(js_err)?;
+                let doc = web_sys::window()
+                    .and_then(|w| w.document())
+                    .ok_or("no document")?;
+                let a: web_sys::HtmlAnchorElement = doc
+                    .create_element("a")
+                    .map_err(js_err)?
+                    .dyn_into()
+                    .map_err(js_err)?;
+                a.set_href(&url);
+                a.set_download(&n);
+                a.click();
+                // ponytail: revoked at once; Chrome and Firefox have the bytes by then.
+                // Defer it with a timeout if a browser turns out to fetch lazily.
+                let _ = web_sys::Url::revoke_object_url(&url);
+                Ok(format!("{n} (download)"))
+            }
+        }
+    }
+}
+
+#[cfg(target_arch = "wasm32")]
+fn js_err(e: impl std::fmt::Debug) -> String {
+    format!("{e:?}")
+}
+
 /// Hand control back to the browser if we have been decoding for a while.
 ///
 /// `spawn` on wasm is `spawn_local`: a ROI load runs on the *same* thread that

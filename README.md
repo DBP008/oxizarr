@@ -53,7 +53,8 @@ opens and renders.
 ### 🔝 The top bar
 
 `Image` shows and hides the sidebar. Next to it is one button per open image — click one
-to show or hide that image's pane. On the right: **sync views** and **scale bar**.
+to show or hide that image's pane. On the right: **sync views**, **scale bar** and
+**Export**.
 
 ### 🪟 Panes
 
@@ -109,6 +110,28 @@ channel colours, contrast — stays per image.
 
 Images with a time axis get a `t` slider and a ▶ button. Brightness is locked to the
 first frame's range, so the sequence does not flicker as you play it.
+
+### 💾 Export
+
+**Export** (top right) saves what you are looking at as TIFF, re-read at a pyramid level
+you choose — level 0, full resolution, by default — not at screen resolution:
+
+* the **raw data** in the store's own pixel type (uint8/16, int16, uint/int32, float32;
+  anything else as float32), and
+* the **rendered RGB**: your contrast, gamma, colormaps and label overlays, optionally
+  with a scale bar.
+
+**Slice** writes the plane on screen. In Ortho that is XY, XZ and ZY as separate files,
+plus a montage of the three with an optional crosshair. **Datacube** writes XY planes over
+a z and t range you pick. **Crop to the view** limits either to what is on screen, and the
+**Raw channels** list chooses which channels go into the raw file.
+
+Files are **OME-TIFF** (physical pixel sizes, channel names and colours, and the viewing
+settings in the metadata) or **ImageJ TIFF** (opens as a hyperstack in Fiji, under 4 GB).
+Natively they go to the working directory. In Chrome/Edge you pick a folder once and every
+export streams into it plane by plane, so a datacube is never held in memory. Other
+browsers download each file, up to ~1.5 GB. In 3D, Export saves a screenshot of the
+volume view instead.
 
 ## 🐘 Large images
 

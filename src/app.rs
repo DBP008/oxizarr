@@ -1,3 +1,4 @@
+use crate::export;
 use crate::ngff::{self, Cache, Channel, Chans, Cmap, Image, Roi, Source, Volume, MAX_CHANNELS};
 use crate::render::{Draw, Resources, Uni, TILES, VIEWS};
 use crate::store::{spawn, Store};
@@ -24,6 +25,8 @@ enum Msg {
     Image(u64, Box<Result<Image, String>>),
     Base(u64, Box<Result<(Arc<Volume>, String), String>>),
     Detail(u64, Box<Result<(Arc<Volume>, String), String>>),
+    /// An export finished: where the files went, or why it stopped.
+    Exported(u64, Result<String, String>),
 }
 
 /// Pan/zoom for one slice view. Centre is in normalised plane coords.
@@ -1595,7 +1598,7 @@ fn pinch(ui: &egui::Ui, rect: egui::Rect) -> Option<(f32, egui::Pos2)> {
         .then(|| (t.zoom_delta.ln() / 0.002, t.center_pos))
 }
 
-fn in_plane(axis: usize) -> (usize, usize) {
+pub(crate) fn in_plane(axis: usize) -> (usize, usize) {
     match axis {
         0 => (2, 1), // XY: x horizontal, y vertical
         1 => (2, 0), // XZ: x horizontal, z vertical — under XY, sharing its x
@@ -2909,7 +2912,7 @@ fn export(anns: &[Ann], dims: [usize; 3], vox: [f32; 3], unit: &str) -> String {
 
 /// Microns per `unit`, if it is a metric length at all. A store with no declared unit
 /// measures in pixels, and there is no honest micron to give for those.
-fn um_per(unit: &str) -> Option<f64> {
+pub(crate) fn um_per(unit: &str) -> Option<f64> {
     LADDER
         .iter()
         .find(|(n, _)| *n == unit)
@@ -3103,6 +3106,63 @@ pub struct App {
     mode: Mode,
     backend: String,
     max_3d: usize,
+    export: ExportUi,
+}
+
+/// The Export menu's settings, kept between exports, and the one in flight.
+struct ExportUi {
+    cube: bool,
+    crop: bool,
+    level: usize,
+    fmt: export::Format,
+    raw: bool,
+    rgb: bool,
+    scalebar: bool,
+    montage: bool,
+    cross: bool,
+    thick: usize,
+    /// Datacube ranges, at `level` for z: half-open.
+    z: [usize; 2],
+    t: [usize; 2],
+    /// Stored channels to write raw, and the image they were set up for: another
+    /// image starts again from its visible channels.
+    ch: Vec<bool>,
+    doc: u64,
+    run: Option<Running>,
+    /// A 3D screenshot was asked for and has not arrived. The backend captures a
+    /// frame or two later and reads it back asynchronously, so frames have to keep
+    /// coming until it does — an idle canvas would never deliver it.
+    shooting: bool,
+}
+
+struct Running {
+    progress: Arc<AtomicU32>,
+    done: Arc<AtomicU32>,
+    total: usize,
+    stop: Arc<AtomicBool>,
+}
+
+impl Default for ExportUi {
+    fn default() -> Self {
+        ExportUi {
+            cube: false,
+            crop: true,
+            level: 0,
+            fmt: export::Format::Ome,
+            raw: true,
+            rgb: true,
+            scalebar: true,
+            montage: true,
+            cross: true,
+            thick: 1,
+            z: [0, 1],
+            t: [0, 1],
+            ch: vec![],
+            doc: u64::MAX,
+            run: None,
+            shooting: false,
+        }
+    }
 }
 
 impl App {
@@ -3147,6 +3207,7 @@ impl App {
             mode: Mode::Two,
             backend,
             max_3d,
+            export: ExportUi::default(),
         };
         // deep link: index.html#<store url> opens that dataset straight away
         #[cfg(target_arch = "wasm32")]
@@ -3202,9 +3263,15 @@ impl App {
             self.open(s, ctx);
         }
         while let Ok(m) = self.rx.try_recv() {
-            let (Msg::Sources(id, _) | Msg::Image(id, _) | Msg::Base(id, _) | Msg::Detail(id, _)) =
-                &m;
+            let (Msg::Sources(id, _)
+            | Msg::Image(id, _)
+            | Msg::Base(id, _)
+            | Msg::Detail(id, _)
+            | Msg::Exported(id, _)) = &m;
             let id = *id;
+            if matches!(m, Msg::Exported(..)) {
+                self.export.run = None;
+            }
             let Some(d) = self.docs.iter_mut().find(|d| d.id == id) else {
                 continue; // the image was closed while loading
             };
@@ -3256,6 +3323,14 @@ impl App {
                         }
                         Err(e) => d.status = format!("Error: {e}"),
                     }
+                }
+                Msg::Exported(_, r) => {
+                    d.status = match r {
+                        Ok(s) => s,
+                        Err(e) => format!("Export: {e}"),
+                    };
+                    // the status line lives in the sidebar, which may be closed
+                    self.show_side = true;
                 }
             }
             for (store, path, host) in labels {
@@ -3705,6 +3780,7 @@ impl App {
                     self.active = i;
                 }
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    self.export_menu(ui, ctx);
                     ui.checkbox(&mut self.scalebar, "scale bar");
                     if ui
                         .button(iconed(ico::ARROWS_OUT, GREEN, "Fit"))
@@ -4233,9 +4309,394 @@ impl App {
     }
 }
 
+// =========================================================================
+// Export: the menu, and turning what is on screen into an `export::Job`.
+// =========================================================================
+
+/// The box a view shows at `level`, in ROI order (x, y, z): the panel's pan and zoom
+/// when `crop` (what `visible_box` reads too, unpadded), the whole plane otherwise,
+/// and one voxel deep at the crosshair along the axis it slices.
+fn export_box(d: &Doc, img: &Image, axis: usize, level: usize, crop: bool) -> [[usize; 2]; 3] {
+    let dims = img.dims(level);
+    let mut b = dims.map(|n| [0, n]);
+    let (h, v) = in_plane(axis);
+    let p = d.placed[axis];
+    if crop && p.live {
+        for (a, o, s) in [(h, p.off[0], p.scale[0]), (v, p.off[1], p.scale[1])] {
+            let r = 2 - a;
+            let n = dims[r];
+            let lo = ((o.max(0.0) * n as f32) as usize).min(n - 1);
+            let hi = (((o + s).min(1.0) * n as f32).ceil() as usize).clamp(lo + 1, n);
+            b[r] = [lo, hi];
+        }
+    }
+    let r = 2 - axis;
+    let i = ((d.cross[axis] * dims[r] as f32) as usize).min(dims[r] - 1);
+    b[r] = [i, i + 1];
+    b
+}
+
+fn layer_of(d: &Doc) -> Option<export::Layer> {
+    let img = d.img.clone()?;
+    Some(export::Layer {
+        store: d.store.clone(),
+        chans: img
+            .channels
+            .iter()
+            .map(|c| export::Chan {
+                on: c.on,
+                color: c.color,
+                cmap: c.cmap,
+                lo: c.lo,
+                hi: c.hi,
+            })
+            .collect(),
+        img,
+        gamma: d.gamma,
+        opacity: if d.overlay_on.is_some() {
+            d.opacity
+        } else {
+            1.0
+        },
+    })
+}
+
+/// A title as a file name.
+fn file_stem(s: &str) -> String {
+    let t: String = s
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let t = t.trim_matches(['_', '.']).to_string();
+    if t.is_empty() {
+        "image".into()
+    } else {
+        t
+    }
+}
+
+impl App {
+    fn export_menu(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        if let Some(r) = &self.export.run {
+            if ui
+                .button(iconed(ico::X, RED, "Cancel"))
+                .on_hover_text("Stop after the plane being written")
+                .clicked()
+            {
+                r.stop.store(true, Ordering::Relaxed);
+            }
+            let done = (r.done.load(Ordering::Relaxed) as usize).min(r.total);
+            ui.add(
+                egui::ProgressBar::new(
+                    (done as f32 + r.progress.load(Ordering::Relaxed) as f32 / 100.0)
+                        / r.total.max(1) as f32,
+                )
+                .desired_width(140.0)
+                .text(format!("export {done}/{}", r.total)),
+            );
+            ctx.request_repaint_after(std::time::Duration::from_millis(200));
+            return;
+        }
+        let cfg = egui::containers::menu::MenuConfig::new()
+            .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside);
+        egui::containers::menu::MenuButton::new(iconed(ico::EXPORT, ACCENT, "Export"))
+            .config(cfg)
+            .ui(ui, |ui| self.export_body(ui, ctx));
+    }
+
+    fn export_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.set_min_width(260.0);
+        ui.set_max_width(300.0);
+        let Some(i) = self.mode_target() else {
+            ui.label("Open an image first.");
+            return;
+        };
+        let d = &self.docs[i];
+        let Some(img) = d.img.as_ref() else {
+            ui.label("Still loading.");
+            return;
+        };
+        let e = &mut self.export;
+        let nt = img.len_of(0, "t");
+        if e.doc != d.id || e.ch.len() != img.channels.len() {
+            *e = ExportUi {
+                ch: img.channels.iter().map(|c| c.on).collect(),
+                z: [0, img.dims(0)[2]],
+                t: [0, nt],
+                doc: d.id,
+                level: 0,
+                ..std::mem::take(e)
+            };
+        }
+        if d.mode == Mode::Three {
+            ui.add(
+                egui::Label::new("3D saves the volume view as an RGB TIFF, at screen resolution.")
+                    .wrap(),
+            );
+            if ui
+                .button(iconed(ico::CAMERA, ACCENT, "Save screenshot"))
+                .clicked()
+            {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(d.id)));
+                e.shooting = true;
+                ui.close();
+            }
+            return;
+        }
+        let ortho = d.mode == Mode::Ortho;
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut e.cube, false, "Slice")
+                .on_hover_text(if ortho {
+                    "XY, XZ and ZY at the crosshair"
+                } else {
+                    "The plane on screen"
+                });
+            ui.selectable_value(&mut e.cube, true, "Datacube")
+                .on_hover_text("XY planes over a z and t range, streamed to the file");
+        });
+        ui.separator();
+        ui.checkbox(&mut e.crop, "Crop to the view")
+            .on_hover_text("What is on screen, rather than the whole plane");
+        let lv = e.level.min(img.levels.len() - 1);
+        egui::ComboBox::from_label("level")
+            .selected_text({
+                let d = img.dims(lv);
+                format!("{lv} · {}×{}×{}", d[0], d[1], d[2])
+            })
+            .show_ui(ui, |ui| {
+                for l in 0..img.levels.len() {
+                    let d = img.dims(l);
+                    if ui
+                        .selectable_value(
+                            &mut e.level,
+                            l,
+                            format!("{l} · {}×{}×{}", d[0], d[1], d[2]),
+                        )
+                        .clicked()
+                    {
+                        e.z = [0, d[2]];
+                    }
+                }
+            });
+        let nz = img.dims(e.level)[2];
+        e.z = [e.z[0].min(nz - 1), e.z[1].clamp(e.z[0].min(nz - 1) + 1, nz)];
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut e.fmt, export::Format::Ome, "OME-TIFF");
+            ui.selectable_value(&mut e.fmt, export::Format::ImageJ, "ImageJ TIFF")
+                .on_hover_text("Opens as a hyperstack in Fiji; classic TIFF, so under 4 GB");
+        });
+        ui.checkbox(&mut e.raw, "Raw data, in the store's dtype");
+        ui.checkbox(&mut e.rgb, "Rendered RGB");
+        ui.add_enabled(
+            e.rgb || (ortho && e.montage),
+            egui::Checkbox::new(&mut e.scalebar, "Scale bar on the RGB"),
+        );
+        if ortho && !e.cube {
+            ui.checkbox(&mut e.montage, "Montage of the three views");
+            ui.horizontal(|ui| {
+                ui.checkbox(&mut e.cross, "Crosshair");
+                ui.add_enabled(
+                    e.cross,
+                    egui::DragValue::new(&mut e.thick)
+                        .range(1..=64)
+                        .suffix(" px"),
+                );
+            });
+        }
+        if e.cube {
+            let range = |ui: &mut egui::Ui, name: &str, r: &mut [usize; 2], n: usize| {
+                ui.horizontal(|ui| {
+                    ui.label(name);
+                    ui.add(egui::DragValue::new(&mut r[0]).range(0..=n - 1));
+                    ui.label("to");
+                    let mut last = r[1] - 1;
+                    ui.add(egui::DragValue::new(&mut last).range(r[0]..=n - 1));
+                    r[1] = last.max(r[0]) + 1;
+                    ui.label(format!("of {n}"));
+                });
+            };
+            range(ui, "z", &mut e.z, nz);
+            range(ui, "t", &mut e.t, nt);
+        }
+        egui::CollapsingHeader::new(format!(
+            "Raw channels ({} of {})",
+            e.ch.iter().filter(|c| **c).count(),
+            e.ch.len()
+        ))
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .max_height(180.0)
+                .show(ui, |ui| {
+                    for (k, c) in img.channels.iter().enumerate() {
+                        ui.checkbox(&mut e.ch[k], short(&c.label, 30));
+                    }
+                });
+        });
+        // what it will cost, so a level-0 whole-plane cube is not a surprise
+        let axes: &[usize] = if ortho && !e.cube { &[0, 1, 2] } else { &[0] };
+        let px = img.levels[e.level].array.dtype.size().min(4);
+        let nc = e.ch.iter().filter(|c| **c).count();
+        let deep = if e.cube {
+            (e.z[1] - e.z[0]) * (e.t[1] - e.t[0])
+        } else {
+            1
+        };
+        let bytes: usize = axes
+            .iter()
+            .map(|&a| {
+                let b = export_box(d, img, a, e.level, e.crop);
+                let n = (b[0][1] - b[0][0]) * (b[1][1] - b[1][0]) * (b[2][1] - b[2][0]);
+                n * (e.raw as usize * nc * px + e.rgb as usize * 3) * deep
+            })
+            .sum();
+        ui.label(
+            RichText::new(format!("≈ {:.1} MB", bytes as f64 / 1e6))
+                .small()
+                .color(Color32::from_gray(150)),
+        );
+        if !crate::store::can_stream() {
+            ui.add(
+                egui::Label::new(
+                    RichText::new(
+                        "This browser downloads each file whole; Chrome/Edge stream to a folder.",
+                    )
+                    .small()
+                    .color(AMBER),
+                )
+                .wrap(),
+            );
+        }
+        let ok = e.raw && nc > 0 || e.rgb || (ortho && !e.cube && e.montage);
+        if ui
+            .add_enabled(ok, egui::Button::new(iconed(ico::EXPORT, GREEN, "Export")))
+            .clicked()
+        {
+            self.start_export(i, ctx);
+            ui.close();
+        }
+    }
+
+    fn start_export(&mut self, i: usize, ctx: &egui::Context) {
+        let d = &self.docs[i];
+        let (Some(img), Some(layer)) = (d.img.as_ref(), layer_of(d)) else {
+            return;
+        };
+        let e = &self.export;
+        let ortho = d.mode == Mode::Ortho && !e.cube;
+        let axes: &[usize] = if ortho { &[0, 1, 2] } else { &[0] };
+        let overlays = self
+            .docs
+            .iter()
+            .filter(|o| o.overlay_on == Some(d.id) && o.visible)
+            .filter_map(layer_of)
+            .collect();
+        let job = export::Job {
+            name: file_stem(&d.title),
+            layer,
+            overlays,
+            level: e.level,
+            raw_ch: (0..e.ch.len()).filter(|&c| e.ch[c]).collect(),
+            planes: axes
+                .iter()
+                .map(|&a| (a, export_box(d, img, a, e.level, e.crop)))
+                .collect(),
+            cube: e.cube.then_some((e.z, e.t)),
+            t: d.t,
+            raw: e.raw,
+            rgb: e.rgb,
+            scalebar: e.scalebar,
+            montage: ortho && e.montage,
+            cross: (ortho && e.cross).then_some((e.thick, d.cross)),
+            fmt: e.fmt,
+            cache: self.cache.clone(),
+            progress: Arc::new(AtomicU32::new(0)),
+            done: Arc::new(AtomicU32::new(0)),
+            stop: Arc::new(AtomicBool::new(false)),
+        };
+        self.export.run = Some(Running {
+            progress: job.progress.clone(),
+            done: job.done.clone(),
+            total: job.total(),
+            stop: job.stop.clone(),
+        });
+        let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), d.id);
+        spawn(async move {
+            // the folder to stream into, asked once a session; cancelled, it downloads
+            crate::store::export_dir().await;
+            let r = export::run(job).await;
+            let _ = tx.send(Msg::Exported(id, r));
+            ctx.request_repaint();
+        });
+    }
+
+    /// The reply to the 3D view's "Save screenshot": the volume panel cut out of the
+    /// frame and written as RGB.
+    fn screenshot(&mut self, ctx: &egui::Context) {
+        let shots: Vec<(u64, Arc<egui::ColorImage>)> = ctx.input(|i| {
+            i.raw
+                .events
+                .iter()
+                .filter_map(|e| match e {
+                    egui::Event::Screenshot {
+                        user_data, image, ..
+                    } => user_data
+                        .data
+                        .as_ref()?
+                        .downcast_ref::<u64>()
+                        .map(|id| (*id, image.clone())),
+                    _ => None,
+                })
+                .collect()
+        });
+        if !shots.is_empty() {
+            self.export.shooting = false;
+        } else if self.export.shooting {
+            ctx.request_repaint();
+        }
+        let ppp = ctx.pixels_per_point();
+        for (id, im) in shots {
+            let Some(d) = self.docs.iter().find(|d| d.id == id) else {
+                continue;
+            };
+            let Some(p) = d.panels.last() else { continue };
+            let [iw, ih] = im.size;
+            let x0 = ((p.rect.min.x * ppp).round().max(0.0) as usize).min(iw);
+            let y0 = ((p.rect.min.y * ppp).round().max(0.0) as usize).min(ih);
+            let x1 = ((p.rect.max.x * ppp).round() as usize).clamp(x0, iw);
+            let y1 = ((p.rect.max.y * ppp).round() as usize).clamp(y0, ih);
+            let (w, h) = (x1 - x0, y1 - y0);
+            if w == 0 || h == 0 {
+                continue;
+            }
+            let mut px = Vec::with_capacity(w * h * 3);
+            for y in y0..y1 {
+                for c in &im.pixels[y * iw + x0..y * iw + x1] {
+                    px.extend([c.r(), c.g(), c.b()]);
+                }
+            }
+            let name = format!("{}_t{}_3d", file_stem(&d.title), d.t);
+            let (tx, ctx, f) = (self.tx.clone(), ctx.clone(), self.export.fmt);
+            let note = format!("{} · {}", RAYS[d.ray], d.store.name());
+            spawn(async move {
+                crate::store::export_dir().await;
+                let r = export::shot(&name, w, h, &px, f, note).await;
+                let _ = tx.send(Msg::Exported(id, r));
+                ctx.request_repaint();
+            });
+        }
+    }
+}
+
 impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.poll(ctx);
+        self.screenshot(ctx);
         self.keys(ctx);
         self.dropped(ctx);
         self.top_bar(ctx);
@@ -4643,7 +5104,7 @@ fn range_slider(
     );
 }
 
-fn fmt(v: f64) -> String {
+pub(crate) fn fmt(v: f64) -> String {
     if v != 0.0 && (v.abs() < 0.01 || v.abs() >= 1e5) {
         format!("{v:.2e}")
     } else if v.fract() == 0.0 {
@@ -4653,7 +5114,7 @@ fn fmt(v: f64) -> String {
     }
 }
 
-fn unit(u: &str) -> String {
+pub(crate) fn unit(u: &str) -> String {
     match u {
         "micrometer" | "micron" => "µm",
         "nanometer" => "nm",
@@ -4677,7 +5138,7 @@ const LADDER: [(&str, f64); 5] = [
     ("m", 1.0),
 ];
 
-fn rescale(v: f64, unit: &str) -> (f64, String) {
+pub(crate) fn rescale(v: f64, unit: &str) -> (f64, String) {
     let Some(base) = LADDER.iter().find(|(n, _)| *n == unit) else {
         return (v, unit.to_string());
     };
@@ -4696,12 +5157,7 @@ fn scale_bar(ui: &mut egui::Ui, rect: egui::Rect, upp: f32, unit: &str) {
     if !(raw.is_finite() && raw > 0.0) {
         return;
     }
-    let mag = 10f64.powf(raw.log10().floor());
-    let nice = [1.0, 2.0, 5.0, 10.0]
-        .into_iter()
-        .map(|m| m * mag)
-        .min_by(|a, b| (a - raw).abs().total_cmp(&(b - raw).abs()))
-        .unwrap();
+    let nice = crate::export::nice(raw);
     let px = (nice / upp as f64) as f32;
     if px < 20.0 || px > rect.width() * 0.8 {
         return;

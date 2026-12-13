@@ -2084,6 +2084,7 @@ dependencies = [
  "pollster",
  "ruzstd",
  "serde_json",
+ "tiff",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",

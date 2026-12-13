@@ -1111,95 +1111,27 @@ async fn fetch_one<'a>(
     (job, fetch_chunk(store, a, cache, ck, &key, ci, want).await)
 }
 
-pub async fn load_roi(
+/// Fetches, decodes and places every chunk `roi` touches into `acc`: the part of a
+/// load that `load_roi` (packed u8) and `load_raw` (unquantised f32) share.
+/// Returns when it started and where the time went: fetch, decode, place.
+async fn fill(
     store: &Store,
     img: &Image,
-    roi: Roi,
-    // quantisation range per channel slot, where it is already locked: a timelapse
-    // keeps a stable brightness instead of auto-levelling every frame. A slot past
-    // the end, or `None`, is discovered from this load.
-    fixed: &[Option<(f32, f32)>],
+    roi: &Roi,
     cache: &Arc<Mutex<Cache>>,
     progress: &Arc<AtomicU32>,
-    // The volume is handed back shared: the caller keeps it in an `Arc` anyway, and
-    // the cache holds the same allocation. `String` is where this load's time went.
-) -> Result<(Arc<Volume>, String), String> {
+    acc: &mut Acc,
+    q: &(dyn Fn(f32, usize) -> u8 + Sync),
+) -> Result<(f64, f64, f64, f64), String> {
+    let roi = *roi;
     let lv = &img.levels[roi.level];
     let (a, rank) = (&lv.array, lv.array.shape.len());
     let pre = join(&img.prefix, &lv.path);
-    let level_dims = img.dims(roi.level);
     let nc = roi.ch.len();
-    // `sz` is how many z planes are *loaded*: with a step, fewer than the box is deep
-    let (sx, sy, sz) = (roi.size[0], roi.size[1], roi.nz());
-    if sx == 0 || sy == 0 || sz == 0 {
-        return Err("empty region".into());
-    }
-    // Same store, same image, same box: hand back the packed bytes. `fixed` has to
-    // agree, since it is what the voxels were quantised against.
-    let vk = format!("{}#{pre}#{roi:?}", store.name());
-    if let Some(v) = cache.lock().unwrap().vols.get(&vk) {
-        if fixed
-            .iter()
-            .zip(&v.range)
-            .all(|(f, r)| f.is_none_or(|f| f == *r))
-        {
-            progress.store(100, Ordering::Relaxed);
-            return Ok((v, "cached".into()));
-        }
-    }
-
-    let nvox = sx * sy * sz * nc;
-    // Where each array axis lands in the packed volume: the destination index is
-    // `sum over axes of (global - off) * ds`, which is `layer = z * nc + c` written
-    // out. Resolving the axis names once here is what keeps them out of the inner
-    // loop — they used to be matched as strings per voxel.
-    let ds: Vec<usize> = (0..rank)
-        .map(|i| match img.axes[i].as_str() {
-            "x" => 1,
-            "y" => sx,
-            "z" => sx * sy * nc,
-            "c" => sx * sy,
-            _ => 0, // pinned: contributes nothing, and spans one index
-        })
-        .collect();
+    let (sx, sy) = (roi.size[0], roi.size[1]);
+    let ds = dest_strides(img, rank, sx, sy, nc);
     let ca = img.axis("c");
     let want = want_of(img, a, &roi);
-
-    // Label ids must survive as ids: wrap them into the byte instead of rescaling,
-    // which is what a random colour table does with them anyway.
-    let is_label = img.is_label;
-    let quant = move |v: f32, (lo, hi): (f32, f32)| -> u8 {
-        if is_label {
-            v as i64 as u8
-        } else {
-            (((v - lo) / (hi - lo)).clamp(0.0, 1.0) * 255.0) as u8
-        }
-    };
-
-    // The quantisation range is locked from the first volume (`Doc::norm`), so every
-    // streaming load already knows it and can pack straight to u8: a quarter of the
-    // memory, and two fewer passes over the whole volume. Only the first load, which
-    // has to discover the range, needs the f32 accumulator.
-    let known: Option<Vec<(f32, f32)>> = (0..nc)
-        .map(|c| {
-            if is_label {
-                Some((0.0, 255.0))
-            } else {
-                fixed.get(c).copied().flatten()
-            }
-        })
-        .collect();
-    let mut acc = match &known {
-        Some(r) => {
-            let mut v = vec![0u8; nvox];
-            for (p, plane) in v.chunks_mut(sx * sy).enumerate() {
-                plane.fill(quant(a.fill, r[p % nc]));
-            }
-            Acc::U8(v)
-        }
-        None => Acc::F32(vec![a.fill; nvox]),
-    };
-
     let jobs = jobs(img, a, &roi);
 
     // the cache is shared between open images, so keys carry the store they came from
@@ -1252,22 +1184,134 @@ pub async fn load_roi(
                 if let Some(c) = ca {
                     off[c] -= k;
                 }
-                acc.place(
-                    &vals,
-                    &eff,
-                    &base,
-                    &sw,
-                    &ds,
-                    &off,
-                    (sx * sy, nc),
-                    &|v, c| quant(v, known.as_ref().map_or((0.0, 1.0), |r| r[c])),
-                );
+                acc.place(&vals, &eff, &base, &sw, &ds, &off, (sx * sy, nc), q);
             }
             t_place += now_ms() - t;
             // decoding is on the paint thread in the browser; let it paint
             crate::store::breathe().await;
         }
     }
+
+    Ok((t0, t_fetch, t_decode, t_place))
+}
+
+/// Where each array axis lands in a packed volume: the destination index is
+/// `sum over axes of (global - off) * ds`, which is `layer = z * nc + c` written out.
+/// Resolving the axis names once here is what keeps them out of the inner loop —
+/// they used to be matched as strings per voxel.
+fn dest_strides(img: &Image, rank: usize, sx: usize, sy: usize, nc: usize) -> Vec<usize> {
+    (0..rank)
+        .map(|i| match img.axes[i].as_str() {
+            "x" => 1,
+            "y" => sx,
+            "z" => sx * sy * nc,
+            "c" => sx * sy,
+            _ => 0, // pinned: contributes nothing, and spans one index
+        })
+        .collect()
+}
+
+/// The voxels of `roi` as stored, unquantised: `f32`, laid out like `Volume::data`
+/// (`layer = z * nc + c`). For export, so it skips the volume cache — which holds
+/// quantised bytes — and goes through the chunk cache like any other load.
+pub async fn load_raw(
+    store: &Store,
+    img: &Image,
+    roi: Roi,
+    cache: &Arc<Mutex<Cache>>,
+    progress: &Arc<AtomicU32>,
+) -> Result<Vec<f32>, String> {
+    let n = roi.size[0] * roi.size[1] * roi.nz() * roi.ch.len();
+    if n == 0 {
+        return Err("empty region".into());
+    }
+    let mut acc = Acc::F32(vec![img.levels[roi.level].array.fill; n]);
+    fill(store, img, &roi, cache, progress, &mut acc, &|_, _| 0).await?;
+    match acc {
+        Acc::F32(v) => Ok(v),
+        Acc::U8(_) => unreachable!(),
+    }
+}
+
+pub async fn load_roi(
+    store: &Store,
+    img: &Image,
+    roi: Roi,
+    // quantisation range per channel slot, where it is already locked: a timelapse
+    // keeps a stable brightness instead of auto-levelling every frame. A slot past
+    // the end, or `None`, is discovered from this load.
+    fixed: &[Option<(f32, f32)>],
+    cache: &Arc<Mutex<Cache>>,
+    progress: &Arc<AtomicU32>,
+    // The volume is handed back shared: the caller keeps it in an `Arc` anyway, and
+    // the cache holds the same allocation. `String` is where this load's time went.
+) -> Result<(Arc<Volume>, String), String> {
+    let lv = &img.levels[roi.level];
+    let a = &lv.array;
+    let pre = join(&img.prefix, &lv.path);
+    let level_dims = img.dims(roi.level);
+    let nc = roi.ch.len();
+    // `sz` is how many z planes are *loaded*: with a step, fewer than the box is deep
+    let (sx, sy, sz) = (roi.size[0], roi.size[1], roi.nz());
+    if sx == 0 || sy == 0 || sz == 0 {
+        return Err("empty region".into());
+    }
+    // Same store, same image, same box: hand back the packed bytes. `fixed` has to
+    // agree, since it is what the voxels were quantised against.
+    let vk = format!("{}#{pre}#{roi:?}", store.name());
+    if let Some(v) = cache.lock().unwrap().vols.get(&vk) {
+        if fixed
+            .iter()
+            .zip(&v.range)
+            .all(|(f, r)| f.is_none_or(|f| f == *r))
+        {
+            progress.store(100, Ordering::Relaxed);
+            return Ok((v, "cached".into()));
+        }
+    }
+
+    let nvox = sx * sy * sz * nc;
+
+    // Label ids must survive as ids: wrap them into the byte instead of rescaling,
+    // which is what a random colour table does with them anyway.
+    let is_label = img.is_label;
+    let quant = move |v: f32, (lo, hi): (f32, f32)| -> u8 {
+        if is_label {
+            v as i64 as u8
+        } else {
+            (((v - lo) / (hi - lo)).clamp(0.0, 1.0) * 255.0) as u8
+        }
+    };
+
+    // The quantisation range is locked from the first volume (`Doc::norm`), so every
+    // streaming load already knows it and can pack straight to u8: a quarter of the
+    // memory, and two fewer passes over the whole volume. Only the first load, which
+    // has to discover the range, needs the f32 accumulator.
+    let known: Option<Vec<(f32, f32)>> = (0..nc)
+        .map(|c| {
+            if is_label {
+                Some((0.0, 255.0))
+            } else {
+                fixed.get(c).copied().flatten()
+            }
+        })
+        .collect();
+    let mut acc = match &known {
+        Some(r) => {
+            let mut v = vec![0u8; nvox];
+            for (p, plane) in v.chunks_mut(sx * sy).enumerate() {
+                plane.fill(quant(a.fill, r[p % nc]));
+            }
+            Acc::U8(v)
+        }
+        None => Acc::F32(vec![a.fill; nvox]),
+    };
+
+    let (t0, t_fetch, t_decode, t_place) =
+        fill(store, img, &roi, cache, progress, &mut acc, &|v, c| {
+            quant(v, known.as_ref().map_or((0.0, 1.0), |r| r[c]))
+        })
+        .await?;
 
     let t = now_ms();
     // only the first load of an image bins: the doc keeps those and never asks again
@@ -1790,6 +1834,28 @@ mod tests {
                     assert_eq!(a, b, "c{c} y{y} x{x}");
                 }
             }
+        }
+    }
+
+    /// `load_raw` is the same voxels `load_roi` packs, before packing: quantised
+    /// against the range the packed load measured, it is that load byte for byte.
+    #[test]
+    #[ignore = "network"]
+    fn raw_plane_matches_the_quantised_load() {
+        let roi = plane([20, 10, 0], [30, 25, 1]);
+        let (img, packed) = load(roi, &[]);
+        let cache = Arc::new(Mutex::new(Cache::default()));
+        let raw =
+            pollster::block_on(load_raw(&sample(), &img, roi, &cache, &Arc::default())).unwrap();
+        assert_eq!(raw.len(), packed.data.len());
+        for (i, (&v, &b)) in raw.iter().zip(&packed.data).enumerate() {
+            let q = if img.is_label {
+                v as i64 as u8
+            } else {
+                let (lo, hi) = packed.range[i / (30 * 25)];
+                (((v - lo) / (hi - lo)).clamp(0.0, 1.0) * 255.0) as u8
+            };
+            assert_eq!(q, b, "voxel {i}");
         }
     }
 

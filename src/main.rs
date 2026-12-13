@@ -1,8 +1,10 @@
 mod app;
 mod codec;
+mod export;
 mod ngff;
 mod render;
 mod store;
+mod tiff;
 mod zarr;
 
 /// eframe defaults to WebGL2 baseline limits, which cap 3D textures at 256 voxels.

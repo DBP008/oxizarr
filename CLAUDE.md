@@ -20,6 +20,8 @@ the pixels. It also builds native, which is the fastest way to debug the data pa
 | `src/render.rs` | wgpu resources, uniforms, and the egui paint callback |
 | `src/shader.wgsl` | slice + ray-march + colormaps, one shader for every mode |
 | `src/app.rs` | egui: top bar, sidebar, dev panel, tiling, per-image state |
+| `src/export.rs` | TIFF export: CPU shading of the raw values, scale bar, montage, the job loop |
+| `src/tiff.rs` | a front-to-back TIFF/BigTIFF writer, and the OME-XML / ImageJ descriptions |
 
 Everything is pure Rust on purpose — see [Why no zarrs](#why-not-zarrs).
 
@@ -688,13 +690,55 @@ one click on the page. A pasted *path* opens natively; the web clipboard only ev
 carries text, and a folder there still needs the picker.
 
 Deliberately not done: colormap swatches in the combo box (the coefficients live
-only in `shader.wgsl`, and a Rust copy would drift — the `Cmap::tint` dot covers it),
+in `shader.wgsl` and, for export, in `export::colormap` — a swatch could reuse that
+copy now, but it is a second consumer of a formula that already has two homes; the
+`Cmap::tint` dot covers it),
 icons on the Dev panel or in place of the mode words, shortcut rebinding, a command
 palette, keyframe export, a layout manager.
 
 One glyph trap, the same one as for emoji: `∓` is **not** in egui's
 bundled monospace font and renders as ▯. Phosphor covers the icons, not the symbols —
 spell out anything like that, or check it in headless chromium.
+
+## Export
+
+The **Export** menu (`App::export_menu`, right end of the top bar) builds an
+`export::Job` from the doc on screen and runs it like a load, reporting back as
+`Msg::Exported`. Four things are not obvious:
+
+* **The RGB is shaded on the CPU, not read back from the GPU.** `export::shade` ports the
+  slice path of `shade()` from `shader.wgsl`, colormap coefficients included, so that a
+  level-0 plane far bigger than the screen or a 3D texture can be rendered. It works from
+  `ngff::load_raw` (the f32 the loader assembles *before* quantisation, factored out of
+  `load_roi` as `fill`), so it is finer than the GPU's u8 path. **Two copies of one
+  formula**: change a colormap or the blend in the shader and `export.rs` has to follow.
+  Label overlays are painted when one of their levels has the export level's grid
+  (`twin`), and named as skipped otherwise.
+* **`tiff.rs` exists so that nothing ever seeks.** Every page is the same size, so every
+  IFD offset is known before the first byte is written. That is what lets a datacube
+  stream plane by plane into a browser `FileSystemWritableFileStream`, which is async and
+  so cannot sit behind the sync `Write + Seek` the `tiff` crate's encoder needs. That
+  crate is a **dev-dependency**: the tests read the writer's output back through its
+  decoder, an independent reader. It caught one bug already (a description short enough
+  to fit the BigTIFF value field must be stored there, not pointed at). It rejects
+  non-ASCII in an ASCII tag. tifffile and Bio-Formats accept the UTF-8 `µm` the OME-XML
+  carries, so the tests use ASCII descriptions.
+* **One folder, not a save dialog per file.** `store::export_dir` asks for a directory
+  once a session (`showDirectoryPicker`, readwrite) and `Sink::open` creates files in
+  it. An Ortho export makes seven files, and a save dialog per file would also lose the
+  user gesture after the first. Without the API (`Sink::Mem`) each file is held whole
+  and downloaded through a Blob, refused over `MEM_BUDGET`.
+* **The 3D screenshot needs frames to keep coming.** eframe's web runner captures a frame
+  or two after `ViewportCommand::Screenshot` and reads it back asynchronously, so
+  `ExportUi::shooting` keeps requesting repaints until `Event::Screenshot` arrives. An
+  idle canvas never delivers it. The shot includes the view's hint text, which egui
+  paints on the canvas.
+
+Browser check: serve a `trunk build` and drive it with playwright as in
+[Browser checks](#browser-checks). Use
+`window.showDirectoryPicker = async () => navigator.storage.getDirectory()` as an
+init script to exercise the streaming path against the origin-private file system, or
+delete `showDirectoryPicker` to get the download fallback.
 
 ## Codec landmines
 
@@ -814,6 +858,12 @@ building this needs clang, and CI would too — not a "wasm cannot do it" one. T
 | `app::a_diagonal_pinch_still_triangulates` | a region touching itself diagonally comes back with no repeated vertex, so `ear_clip` covers it in `n-2` triangles instead of giving up and filling a wedge |
 | `app::wand_traces_the_region_it_filled` | the traced outline encloses exactly the pixels the fill took — area, and every pixel centre on the right side of it — over a concave region, a single pixel, and a diagonal touch that must stay two regions — and that `thin` keeps the single pixel's square where plain RDP loses it |
 | `app::annotations_round_trip_through_json` | an exported table reads back as the same annotations, in the same planes and colours, and its micron columns follow the voxel size — nulls when the store declares no unit |
+| `tiff::pages_read_back` | classic and BigTIFF, u16 planes and an RGB page with odd sizes, read back through the `tiff` crate |
+| `tiff::imagej_refuses_what_it_cannot_hold` | an ImageJ file past 4 GB is an error, an OME one turns BigTIFF |
+| `export::cpu_shade_matches_the_window` | the window, gamma, gray/viridis ends and label transparency of the CPU shade |
+| `export::scale_bar_lands_on_a_nice_length` | the round length, and the bar's pixels where it says |
+| `ngff::raw_plane_matches_the_quantised_load` | *(`#[ignore]`d, network)* `load_raw` quantised against the measured range is `load_roi`, byte for byte |
+| `export::exports_a_real_store` | *(`#[ignore]`d, network)* an Ortho slice export and an ImageJ cube, with page counts and sizes checked; `OXIZARR_EXPORT_DIR` keeps the files |
 | `ngff::place_lands_every_voxel_where_the_full_array_has_it` | `Acc::place`'s row copies, over a full tczyx grid with a pinned axis and chunks clipping at every edge — at `zstep` 1, 2 and 3, so a step has to keep its phase across a chunk boundary |
 
 `roi_matches_the_full_read` is the important one — it is what makes streaming safe, and
