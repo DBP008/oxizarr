@@ -4392,7 +4392,7 @@ fn mark_of(a: &Ann) -> export::Mark {
 
 /// Set while a 3D screenshot is pending, so the frame it captures has no hint text.
 fn shooting() -> egui::Id {
-    egui::Id::new("oxizarr-shooting")
+    egui::Id::unique("oxizarr-shooting")
 }
 
 fn layer_of(d: &Doc) -> Option<export::Layer> {
@@ -4723,7 +4723,7 @@ impl App {
                 continue;
             };
             let Some(p) = d.panels.last() else { continue };
-            let [iw, ih] = im.size();
+            let [iw, ih] = im.resolution();
             let x0 = ((p.rect.min.x * ppp).round().max(0.0) as usize).min(iw);
             let y0 = ((p.rect.min.y * ppp).round().max(0.0) as usize).min(ih);
             let x1 = ((p.rect.max.x * ppp).round() as usize).clamp(x0, iw);
@@ -5103,7 +5103,7 @@ fn range_slider(
     let at = |v: f32| track.left() + (v - min) / span * track.width();
     let val = |x: f32| min + ((x - track.left()) / track.width()).clamp(0.0, 1.0) * span;
 
-    let key = egui::Id::new(("rs", id));
+    let key = egui::Id::unique(("rs", id));
     if resp.drag_started() || resp.clicked() {
         if let Some(p) = resp.interact_pointer_pos() {
             let pick = ((p.x - at(*lo)).abs() > (p.x - at(*hi)).abs()) as u8;
