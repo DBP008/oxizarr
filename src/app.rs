@@ -3133,6 +3133,8 @@ struct ExportUi {
     /// frame or two later and reads it back asynchronously, so frames have to keep
     /// coming until it does — an idle canvas would never deliver it.
     shooting: bool,
+    /// Where the screenshot callback drops its frame, tagged with the doc it was for.
+    shots: Arc<Mutex<Vec<(u64, Arc<egui::ColorImage>)>>>,
 }
 
 struct Running {
@@ -3161,6 +3163,7 @@ impl Default for ExportUi {
             doc: u64::MAX,
             run: None,
             shooting: false,
+            shots: Default::default(),
         }
     }
 }
@@ -3708,6 +3711,8 @@ impl App {
     }
 
     fn top_bar(&mut self, root: &mut egui::Ui) {
+        let ctx = root.ctx().clone();
+        let ctx = &ctx;
         egui::Panel::top("bar").show(root, |ui| {
             ui.horizontal(|ui| {
                 if ui
@@ -4445,7 +4450,10 @@ impl App {
                 .button(iconed(ico::CAMERA, ACCENT, "Save screenshot"))
                 .clicked()
             {
-                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(egui::UserData::new(d.id)));
+                let (q, id) = (e.shots.clone(), d.id);
+                ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot(
+                    egui::ScreenshotCallback::new(move |im| q.lock().unwrap().push((id, im))),
+                ));
                 e.shooting = true;
                 ui.close();
             }
@@ -4640,22 +4648,7 @@ impl App {
     /// The reply to the 3D view's "Save screenshot": the volume panel cut out of the
     /// frame and written as RGB.
     fn screenshot(&mut self, ctx: &egui::Context) {
-        let shots: Vec<(u64, Arc<egui::ColorImage>)> = ctx.input(|i| {
-            i.raw
-                .events
-                .iter()
-                .filter_map(|e| match e {
-                    egui::Event::Screenshot {
-                        user_data, image, ..
-                    } => user_data
-                        .data
-                        .as_ref()?
-                        .downcast_ref::<u64>()
-                        .map(|id| (*id, image.clone())),
-                    _ => None,
-                })
-                .collect()
-        });
+        let shots = std::mem::take(&mut *self.export.shots.lock().unwrap());
         if !shots.is_empty() {
             self.export.shooting = false;
         } else if self.export.shooting {
@@ -4667,7 +4660,7 @@ impl App {
                 continue;
             };
             let Some(p) = d.panels.last() else { continue };
-            let [iw, ih] = im.size;
+            let [iw, ih] = im.size();
             let x0 = ((p.rect.min.x * ppp).round().max(0.0) as usize).min(iw);
             let y0 = ((p.rect.min.y * ppp).round().max(0.0) as usize).min(ih);
             let x1 = ((p.rect.max.x * ppp).round() as usize).clamp(x0, iw);
@@ -4678,7 +4671,7 @@ impl App {
             }
             let mut px = Vec::with_capacity(w * h * 3);
             for y in y0..y1 {
-                for c in &im.pixels[y * iw + x0..y * iw + x1] {
+                for c in &im.pixels()[y * iw + x0..y * iw + x1] {
                     px.extend([c.r(), c.g(), c.b()]);
                 }
             }
