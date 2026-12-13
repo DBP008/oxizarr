@@ -4791,6 +4791,26 @@ fn open_local_button(ui: &mut egui::Ui, _: &Sender<Store>, _: &egui::Context) {
 
 #[cfg(test)]
 mod tests {
+    /// glam 0.34 dropped `Mat4::perspective_rh`; the 3D view uses the `directx` camera
+    /// projection instead. Pin it to the old closed form: right-handed, Y-up, depth 0..1.
+    #[test]
+    fn the_3d_projection_is_glams_old_perspective_rh() {
+        let (fov, aspect, n, f) = (0.9f32, 1.7f32, 0.01f32, 100.0f32);
+        let m = glam::camera::rh::proj::directx::perspective(fov, aspect, n, f);
+        let t = 1.0 / (fov / 2.0).tan();
+        let want = [
+            [t / aspect, 0.0, 0.0, 0.0],
+            [0.0, t, 0.0, 0.0],
+            [0.0, 0.0, f / (n - f), -1.0],
+            [0.0, 0.0, n * f / (n - f), 0.0],
+        ];
+        for (c, w) in m.to_cols_array_2d().iter().zip(want) {
+            for (a, b) in c.iter().zip(w) {
+                assert!((a - b).abs() < 1e-5 * b.abs().max(1.0), "{c:?} vs {w:?}");
+            }
+        }
+    }
+
     use super::*;
 
     #[test]
