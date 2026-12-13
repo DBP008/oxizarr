@@ -5,26 +5,26 @@ description = "Browser viewer for OME-NGFF / OME-Zarr images"
 edition = "2021"
 
 [dependencies]
-eframe = { version = "0.33", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
-egui = "0.33"
-wgpu = { version = "27", features = ["webgl"] }
+eframe = { version = "0.38", default-features = false, features = ["wgpu", "default_fonts", "x11", "wayland"] }
+egui = "0.38"
+wgpu = { version = "31", features = ["webgl"] }
 bytemuck = { version = "1", features = ["derive"] }
-glam = "0.30"
+glam = "0.34"
 serde_json = "1"
 ome_zarr_metadata = "0.3"
 futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
-ehttp = { version = "0.5", features = ["native-async"] }
+ehttp = { version = "0.8", features = ["native-async"] }
 # pure-rust codecs: no C toolchain, so wasm32 just works
-ruzstd = "0.8"
+ruzstd = "0.9"
 # opt-in: the C libzstd, ~10x ruzstd on real chunks. Needs a C toolchain (clang +
 # lld for wasm32), which is why it is not the default — see CLAUDE.md "Why not zarrs".
-zstd = { version = "0.13", optional = true }
-lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "frame"] }
+zstd = { version = "0.14", optional = true }
+lz4_flex = { version = "0.14", default-features = false, features = ["safe-decode", "frame"] }
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
-egui-phosphor = { version = "0.11", default-features = false, features = ["fill"] }
+egui-phosphor = { version = "0.15", default-features = false, features = ["fill"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-pollster = "0.4"
+pollster = "1"
 env_logger = { version = "0.11", default-features = false, features = ["auto-color", "humantime"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

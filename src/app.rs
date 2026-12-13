@@ -1129,8 +1129,8 @@ impl Doc {
             dist * pitch.sin(),
             dist * pitch.cos() * yaw.cos(),
         );
-        let view = glam::Mat4::look_at_rh(eye, glam::Vec3::ZERO, glam::Vec3::Y);
-        let proj = glam::Mat4::perspective_rh(0.9, rect.width() / rect.height(), 0.01, 100.0);
+        let view = glam::camera::rh::view::look_at_mat4(eye, glam::Vec3::ZERO, glam::Vec3::Y);
+        let proj = glam::camera::rh::proj::directx::perspective(0.9, rect.width() / rect.height(), 0.01, 100.0);
         // unit-cube space -> world: centre it and stretch by the physical extent
         let model =
             glam::Mat4::from_scale(ext) * glam::Mat4::from_translation(glam::Vec3::splat(-0.5));
@@ -3375,19 +3375,20 @@ impl App {
     /// The annotations pane: tool palette, a line saying what the tool does, the table, and
     /// the clipboard. Snapped to the right edge, because a `SidePanel` shrinks the
     /// central rect for free and a `Window` over it would cover the canvas.
-    fn ann_panel(&mut self, ctx: &egui::Context) {
+    fn ann_panel(&mut self, root: &mut egui::Ui) {
+        let ctx = &root.ctx().clone();
         if !self.ann_shown() {
             return;
         }
-        egui::SidePanel::right("annotations")
+        egui::Panel::right("annotations")
             // Fixed, not resizable: the striped table asks for the full width it is
             // given *plus* its scrollbar, so any resizable panel grows by ~10 px the
             // first time an annotation appears — which slides the whole palette sideways
             // under the cursor. The columns do not resize either, so there is
             // nothing here a drag handle would buy.
-            .exact_width(440.0)
+            .exact_size(440.0)
             .resizable(false)
-            .show(ctx, |ui| self.ann_body(ui, ctx));
+            .show(root, |ui| self.ann_body(ui, ctx));
     }
 
     fn ann_body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
@@ -3631,8 +3632,8 @@ impl App {
         self.ann_sort = sort;
     }
 
-    fn top_bar(&mut self, ctx: &egui::Context) {
-        egui::TopBottomPanel::top("bar").show(ctx, |ui| {
+    fn top_bar(&mut self, root: &mut egui::Ui) {
+        egui::Panel::top("bar").show(root, |ui| {
             ui.horizontal(|ui| {
                 if ui
                     .selectable_label(
@@ -3998,8 +3999,9 @@ impl App {
             (i.raw.dropped_files.clone(), pasted)
         });
         for f in files {
-            let name = f.path.as_ref().map(|p| p.display().to_string());
-            if let Some(n) = name.or_else(|| Some(f.name.clone()).filter(|n| n.starts_with("http")))
+            // native: a real path; web: just the file name, so only a URL counts
+            let n = f.path().display().to_string();
+            if cfg!(not(target_arch = "wasm32")) || n.starts_with("http")
             {
                 self.url = n.clone();
                 self.open(local_or_http(&n), ctx);
@@ -4019,7 +4021,7 @@ impl App {
             if let Some(d) = self
                 .mode_target()
                 .map(|i| &mut self.docs[i])
-                .filter(|_| t.starts_with('[') && !ctx.wants_keyboard_input())
+                .filter(|_| t.starts_with('[') && !ctx.egui_wants_keyboard_input())
             {
                 let mut add = vec![];
                 if let (Ok(j), Some(dims)) =
@@ -4032,7 +4034,7 @@ impl App {
                     }
                 }
             }
-            if (t.starts_with("http") || path) && !t.contains('\n') && !ctx.wants_keyboard_input() {
+            if (t.starts_with("http") || path) && !t.contains('\n') && !ctx.egui_wants_keyboard_input() {
                 self.url = t.to_string();
                 self.open(local_or_http(t), ctx);
             }
@@ -4042,7 +4044,7 @@ impl App {
     /// The whole keyboard vocabulary. Guarded on `wants_keyboard_input`, or every one
     /// of these fires while the URL field has focus.
     fn keys(&mut self, ctx: &egui::Context) {
-        if ctx.wants_keyboard_input() {
+        if ctx.egui_wants_keyboard_input() {
             return;
         }
         use egui::Key::*;
@@ -4234,11 +4236,12 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
+    fn ui(&mut self, root: &mut egui::Ui, frame: &mut eframe::Frame) {
+        let ctx = &root.ctx().clone();
         self.poll(ctx);
         self.keys(ctx);
         self.dropped(ctx);
-        self.top_bar(ctx);
+        self.top_bar(root);
         self.dev_panel(ctx);
         self.help_panel(ctx);
 
@@ -4249,11 +4252,11 @@ impl eframe::App for App {
             self.show_side = false;
         }
         if self.show_side {
-            egui::SidePanel::left("side")
-                .default_width(330.0)
-                .width_range(280.0..=560.0)
+            egui::Panel::left("side")
+                .default_size(330.0)
+                .size_range(280.0..=560.0)
                 .resizable(true)
-                .show(ctx, |ui| {
+                .show(root, |ui| {
                     egui::ScrollArea::vertical()
                         .auto_shrink([false, false])
                         .show(ui, |ui| {
@@ -4268,11 +4271,11 @@ impl eframe::App for App {
         }
 
         // a right panel has to be declared before the central one it shrinks
-        self.ann_panel(ctx);
+        self.ann_panel(root);
 
         egui::CentralPanel::default()
             .frame(egui::Frame::NONE.fill(Color32::BLACK))
-            .show(ctx, |ui| {
+            .show(root, |ui| {
                 let rect = ui.max_rect();
                 self.tiles(ui, rect);
             });
@@ -4317,7 +4320,7 @@ impl eframe::App for App {
 
 fn style(ctx: &egui::Context) {
     use egui::{FontFamily::Proportional, FontId, TextStyle::*};
-    let mut s = (*ctx.style()).clone();
+    let mut s = (*ctx.global_style()).clone();
     s.text_styles = [
         (Heading, FontId::new(19.0, Proportional)),
         (Body, FontId::new(14.5, Proportional)),
@@ -4353,7 +4356,7 @@ fn style(ctx: &egui::Context) {
     ] {
         w.corner_radius = r;
     }
-    ctx.set_style(s);
+    ctx.set_global_style(s);
 }
 
 /// The one accent colour. Everything selectable agrees with it.

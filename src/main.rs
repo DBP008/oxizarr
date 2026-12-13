@@ -16,7 +16,7 @@ fn wgpu_options() -> eframe::egui_wgpu::WgpuConfiguration {
             required_limits: a.limits(),
             ..Default::default()
         }),
-        ..Default::default()
+        ..WgpuSetupCreateNew::without_display_handle()
     };
     eframe::egui_wgpu::WgpuConfiguration {
         wgpu_setup: WgpuSetup::CreateNew(setup),
