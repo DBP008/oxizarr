@@ -3126,6 +3126,8 @@ struct ExportUi {
     thick: usize,
     /// Burn the annotations into the RGB.
     anns: bool,
+    /// Stream into a folder (File System Access API) rather than download each file.
+    folder: bool,
     /// Datacube ranges, at `level` for z: half-open.
     z: [usize; 2],
     t: [usize; 2],
@@ -3163,6 +3165,7 @@ impl Default for ExportUi {
             cross: true,
             thick: 1,
             anns: true,
+            folder: true,
             z: [0, 1],
             t: [0, 1],
             ch: vec![],
@@ -4629,7 +4632,14 @@ impl App {
                 .small()
                 .color(Color32::from_gray(150)),
         );
-        if !crate::store::can_stream() {
+        if cfg!(target_arch = "wasm32") && crate::store::can_stream() {
+            ui.horizontal(|ui| {
+                ui.selectable_value(&mut e.folder, true, "Save to folder")
+                    .on_hover_text("Streams into a folder picked once a session");
+                ui.selectable_value(&mut e.folder, false, "Download")
+                    .on_hover_text("Each file whole, through the browser's downloads");
+            });
+        } else if !crate::store::can_stream() {
             ui.add(
                 egui::Label::new(
                     RichText::new(
@@ -4698,10 +4708,10 @@ impl App {
             total: job.total(),
             stop: job.stop.clone(),
         });
-        let (tx, ctx, id) = (self.tx.clone(), ctx.clone(), d.id);
+        let (tx, ctx, id, folder) = (self.tx.clone(), ctx.clone(), d.id, self.export.folder);
         spawn(async move {
             // the folder to stream into, asked once a session; cancelled, it downloads
-            crate::store::export_dir().await;
+            crate::store::export_dir(folder).await;
             let r = export::run(job).await;
             let _ = tx.send(Msg::Exported(id, r));
             ctx.request_repaint();
@@ -4739,9 +4749,9 @@ impl App {
                 }
             }
             let name = format!("{}_t{}_3d", file_stem(&d.title), d.t);
-            let (tx, ctx) = (self.tx.clone(), ctx.clone());
+            let (tx, ctx, folder) = (self.tx.clone(), ctx.clone(), self.export.folder);
             spawn(async move {
-                crate::store::export_dir().await;
+                crate::store::export_dir(folder).await;
                 let r = export::shot(&name, w, h, &px).await;
                 let _ = tx.send(Msg::Exported(id, r));
                 ctx.request_repaint();

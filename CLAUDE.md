@@ -727,7 +727,9 @@ The **Export** menu (`App::export_menu`, right end of the top bar) builds an
   once a session (`showDirectoryPicker`, readwrite) and `Sink::open` creates files in
   it. An Ortho export makes seven files, and a save dialog per file would also lose the
   user gesture after the first. Without the API (`Sink::Mem`) each file is held whole
-  and downloaded through a Blob, refused over `MEM_BUDGET`.
+  and downloaded through a Blob, refused over `MEM_BUDGET`. Where the API exists the menu
+  offers **Save to folder / Download** (`ExportUi::folder`), passed to `export_dir`
+  and honoured by `Sink::open`; the picked folder is kept either way.
 * **The 3D screenshot needs frames to keep coming.** eframe's web runner captures a frame
   or two after `ViewportCommand::Screenshot` and reads it back asynchronously, so
   `ExportUi::shooting` keeps requesting repaints until `Event::Screenshot` arrives. An

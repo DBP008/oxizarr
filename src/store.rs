@@ -180,6 +180,8 @@ pub enum Sink {
 #[cfg(target_arch = "wasm32")]
 thread_local!(static EXPORT_DIR: std::cell::RefCell<Option<web_sys::FileSystemDirectoryHandle>> =
     const { std::cell::RefCell::new(None) });
+#[cfg(target_arch = "wasm32")]
+thread_local!(static TO_DIR: std::cell::Cell<bool> = const { std::cell::Cell::new(true) });
 
 /// Can an export stream to disk? Natively always; in the browser only with the File
 /// System Access API.
@@ -193,12 +195,14 @@ pub fn can_stream() -> bool {
 }
 
 /// Asks for the folder exports stream into, the first time only. `false` if the
-/// user cancelled it — then this export falls back to downloads. A no-op natively.
-pub async fn export_dir() -> bool {
+/// user cancelled it, or `folder` is off — then this export downloads instead.
+/// A no-op natively.
+pub async fn export_dir(folder: bool) -> bool {
     #[cfg(target_arch = "wasm32")]
     {
         use wasm_bindgen::JsCast;
-        if !can_stream() {
+        TO_DIR.set(folder);
+        if !folder || !can_stream() {
             return false;
         }
         if EXPORT_DIR.with(|d| d.borrow().is_some()) {
@@ -223,7 +227,10 @@ pub async fn export_dir() -> bool {
         true
     }
     #[cfg(not(target_arch = "wasm32"))]
-    true
+    {
+        let _ = folder;
+        true
+    }
 }
 
 impl Sink {
@@ -239,7 +246,8 @@ impl Sink {
         {
             use wasm_bindgen::JsCast;
             use wasm_bindgen_futures::JsFuture;
-            let Some(dir) = EXPORT_DIR.with(|d| d.borrow().clone()) else {
+            let Some(dir) = EXPORT_DIR.with(|d| d.borrow().clone()).filter(|_| TO_DIR.get())
+            else {
                 return Ok(Sink::Mem(vec![], name.to_string()));
             };
             let o = web_sys::FileSystemGetFileOptions::new();
