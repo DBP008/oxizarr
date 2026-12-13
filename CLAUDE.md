@@ -20,7 +20,7 @@ the pixels. It also builds native, which is the fastest way to debug the data pa
 | `src/render.rs` | wgpu resources, uniforms, and the egui paint callback |
 | `src/shader.wgsl` | slice + ray-march + colormaps, one shader for every mode |
 | `src/app.rs` | egui: top bar, sidebar, dev panel, tiling, per-image state |
-| `src/export.rs` | TIFF export: CPU shading of the raw values, scale bar, montage, the job loop |
+| `src/export.rs` | TIFF export of raw data, PNG (`png` crate) of the rendered RGB: CPU shading of the raw values, scale bar, montage, the job loop |
 | `src/tiff.rs` | a front-to-back TIFF/BigTIFF writer, and the OME-XML / ImageJ descriptions |
 
 Everything is pure Rust on purpose — see [Why no zarrs](#why-not-zarrs).

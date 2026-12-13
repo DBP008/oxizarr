@@ -1,5 +1,5 @@
-//! Export what is on screen as TIFF: the raw voxels in the store's own dtype, and
-//! the rendered RGB — window, gamma, colormaps, label overlays, optional scale bar
+//! Export what is on screen: the raw voxels as TIFF in the store's own dtype, and
+//! the rendered RGB as PNG — window, gamma, colormaps, label overlays, optional scale bar
 //! and crosshair — at a chosen pyramid level rather than at screen resolution.
 //!
 //! The RGB is shaded on the CPU from the *raw* values, with the same maths as the
@@ -424,12 +424,45 @@ fn ext(f: Format) -> &'static str {
     }
 }
 
+/// Rendered RGB goes out as PNG — for figures and other programs; the TIFFs are the
+/// raw data. `ppm` is pixels per metre, if the store says what a pixel is.
+async fn write_png(name: &str, im: &Rgb, ppm: Option<f64>) -> Result<String, String> {
+    let mut out = vec![];
+    let mut e = png::Encoder::new(&mut out, im.w as u32, im.h as u32);
+    e.set_color(png::ColorType::Rgb);
+    e.set_depth(png::BitDepth::Eight);
+    e.set_compression(png::Compression::Fast);
+    if let Some(p) = ppm {
+        let p = p.round() as u32;
+        e.set_pixel_dims(Some(png::PixelDimensions {
+            xppu: p,
+            yppu: p,
+            unit: png::Unit::Meter,
+        }));
+    }
+    let mut w = e.write_header().map_err(|e| e.to_string())?;
+    w.write_image_data(&im.px).map_err(|e| e.to_string())?;
+    w.finish().map_err(|e| e.to_string())?;
+    let mut sink = Sink::open(name).await?;
+    sink.write(&out).await?;
+    sink.finish().await
+}
+
+/// Pixels per metre for a pixel `phys` units wide.
+fn ppm(phys: f64, unit: &str) -> Option<f64> {
+    um_per(unit).map(|u| 1e6 / (phys * u))
+}
+
 async fn open(name: &str, m: &Meta, spp: usize, pages: usize, f: Format) -> Result<Out, String> {
     let (desc, res) = match f {
         // ImageJ reads pixels per unit straight off XResolution, with no unit tag
         Format::ImageJ => (
             m.imagej(),
-            if m.unit == "px" { (0.0, 1) } else { (1.0 / m.phys[0], 1) },
+            if m.unit == "px" {
+                (0.0, 1)
+            } else {
+                (1.0 / m.phys[0], 1)
+            },
         ),
         // everyone else wants centimetres; OME readers take the XML anyway
         Format::Ome => (
@@ -437,7 +470,14 @@ async fn open(name: &str, m: &Meta, spp: usize, pages: usize, f: Format) -> Resu
             um_per(&m.unit).map_or((0.0, 1), |u| (1e4 / (m.phys[0] * u), 3)),
         ),
     };
-    let tiff = Tiff::new((m.w, m.h, spp), m.px, pages, &desc, res, f == Format::ImageJ)?;
+    let tiff = Tiff::new(
+        (m.w, m.h, spp),
+        m.px,
+        pages,
+        &desc,
+        res,
+        f == Format::ImageJ,
+    )?;
     let mut sink = Sink::open(name).await?;
     if sink.in_memory() && tiff.total() > MEM_BUDGET {
         return Err(format!(
@@ -563,19 +603,6 @@ pub async fn run(job: Job) -> Result<String, String> {
             ),
             false => None,
         };
-        let mut rgb = match job.rgb {
-            true => Some(
-                open(
-                    &format!("{stem}_rgb.{tag}"),
-                    &meta(w, h, [3, nz, nt], phys, true, &notes),
-                    3,
-                    nz * nt,
-                    f,
-                )
-                .await?,
-            ),
-            false => None,
-        };
         'cube: for t in tr[0]..tr[1] {
             for z in zr[0]..zr[1] {
                 if stopped() {
@@ -589,7 +616,7 @@ pub async fn run(job: Job) -> Result<String, String> {
                         o.push(&px_type.encode(&p)).await?;
                     }
                 }
-                if let Some(o) = rgb.as_mut() {
+                if job.rgb {
                     let mut im = Rgb::new(w, h);
                     render(&mut im, l, level, 0, bx, t, &job).await?;
                     for &(ov, lv) in &overlays {
@@ -598,14 +625,15 @@ pub async fn run(job: Job) -> Result<String, String> {
                     if job.scalebar {
                         im.scale_bar(vox[2] as f64, &unit);
                     }
-                    o.push(&im.px).await?;
+                    let n = format!("{stem}_z{z}_t{t}_rgb.png");
+                    wrote.push(write_png(&n, &im, ppm(vox[2] as f64, &unit)).await?);
                 }
                 job.done.fetch_add(1, Ordering::Relaxed);
             }
         }
         // a cancelled cube still closes its files; they hold whole pages up to the
         // cut, and the IFD chain was planned for the rest, so say what it is
-        for o in [raw, rgb].into_iter().flatten() {
+        if let Some(o) = raw {
             wrote.push(o.sink.finish().await?);
         }
         if stopped() {
@@ -678,16 +706,9 @@ pub async fn run(job: Job) -> Result<String, String> {
                     if job.scalebar {
                         one.scale_bar(phys[0], &unit);
                     }
-                    let mut o = open(
-                        &format!("{stem}_rgb.{tag}"),
-                        &meta(w, h, [3, 1, 1], phys, true, &notes),
-                        3,
-                        1,
-                        f,
-                    )
-                    .await?;
-                    o.push(&one.px).await?;
-                    wrote.push(o.sink.finish().await?);
+                    wrote.push(
+                        write_png(&format!("{stem}_rgb.png"), &one, ppm(phys[0], &unit)).await?,
+                    );
                 }
                 tiles.push((axis, im));
             }
@@ -701,16 +722,7 @@ pub async fn run(job: Job) -> Result<String, String> {
             }
             let phys = [vox[2] as f64, vox[2] as f64, vox[0] as f64];
             let stem = format!("{}_t{}_ortho", job.name, job.t);
-            let mut o = open(
-                &format!("{stem}_rgb.{tag}"),
-                &meta(m.w, m.h, [3, 1, 1], phys, true, &notes),
-                3,
-                1,
-                f,
-            )
-            .await?;
-            o.push(&m.px).await?;
-            wrote.push(o.sink.finish().await?);
+            wrote.push(write_png(&format!("{stem}_rgb.png"), &m, ppm(phys[0], &unit)).await?);
         }
     }
     let mut msg = format!("exported {}", wrote.join(", "));
@@ -724,29 +736,13 @@ pub async fn run(job: Job) -> Result<String, String> {
 }
 
 /// A screenshot of the 3D view: RGB at screen resolution, with nothing physical to say.
-pub async fn shot(
-    name: &str,
-    w: usize,
-    h: usize,
-    px: &[u8],
-    f: Format,
-    note: String,
-) -> Result<String, String> {
-    let m = Meta {
-        name: name.into(),
+pub async fn shot(name: &str, w: usize, h: usize, px: &[u8]) -> Result<String, String> {
+    let im = Rgb {
         w,
         h,
-        czt: [3, 1, 1],
-        px: Px::U8,
-        phys: [1.0; 3],
-        unit: "px".into(),
-        channels: vec![],
-        rgb: true,
-        notes: vec![("view".into(), format!("3D {note}"))],
+        px: px.to_vec(),
     };
-    let mut o = open(&format!("{name}.{}", ext(f)), &m, 3, 1, f).await?;
-    o.push(px).await?;
-    Ok(format!("exported {}", o.sink.finish().await?))
+    write_png(&format!("{name}.png"), &im, None).await
 }
 
 /// The Ortho layout — XY top left, ZY to its right, XZ under it — with z stretched
@@ -903,19 +899,41 @@ mod tests {
                 .to_string(),
         );
         assert_eq!((n, wh), (nc, (d[0] as u32, d[1] as u32)), "{msg}");
-        let (n, wh) = pages(
-            &dir.join(format!("t_t0_x{}_ZY_rgb.ome.tif", d[0] / 2))
-                .display()
-                .to_string(),
-        );
-        assert_eq!((n, wh), (1, (d[2] as u32, d[1] as u32)));
-        assert!(dir.join("t_t0_ortho_rgb.ome.tif").exists(), "{msg}");
+        for f in [
+            format!("t_t0_x{}_ZY_rgb.png", d[0] / 2),
+            "t_t0_ortho_rgb.png".into(),
+        ] {
+            assert!(dir.join(&f).exists(), "{f}: {msg}");
+        }
 
         let cube = Some(([1, 4], [0, 1]));
         let msg = pollster::block_on(run(job(Format::ImageJ, cube, vec![(0, full(0))]))).unwrap();
         let (n, _) = pages(&dir.join("t_z1-3_t0-0.tif").display().to_string());
         assert_eq!(n, nc * 3, "{msg}");
-        let (n, _) = pages(&dir.join("t_z1-3_t0-0_rgb.tif").display().to_string());
-        assert_eq!(n, 3);
+        for z in 1..4 {
+            assert!(
+                dir.join(format!("t_z1-3_t0-0_z{z}_t0_rgb.png")).exists(),
+                "{msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn png_reads_back() {
+        let im = Rgb {
+            w: 3,
+            h: 2,
+            px: (0..18).collect(),
+        };
+        let p = std::env::temp_dir().join(format!("oxizarr_{}.png", std::process::id()));
+        pollster::block_on(write_png(&p.display().to_string(), &im, Some(10_000.0))).unwrap();
+        let mut r = png::Decoder::new(std::io::BufReader::new(std::fs::File::open(&p).unwrap()))
+            .read_info()
+            .unwrap();
+        let mut buf = vec![0; r.output_buffer_size().unwrap()];
+        r.next_frame(&mut buf).unwrap();
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(buf, im.px);
+        assert_eq!(r.info().pixel_dims.unwrap().xppu, 10_000);
     }
 }

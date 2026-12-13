@@ -2114,6 +2114,7 @@ dependencies = [
  "js-sys",
  "lz4_flex",
  "ome_zarr_metadata",
+ "png",
  "pollster",
  "ruzstd",
  "serde_json",

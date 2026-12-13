@@ -4443,7 +4443,7 @@ impl App {
         }
         if d.mode == Mode::Three {
             ui.add(
-                egui::Label::new("3D saves the volume view as an RGB TIFF, at screen resolution.")
+                egui::Label::new("3D saves the volume view as a PNG, at screen resolution.")
                     .wrap(),
             );
             if ui
@@ -4676,11 +4676,10 @@ impl App {
                 }
             }
             let name = format!("{}_t{}_3d", file_stem(&d.title), d.t);
-            let (tx, ctx, f) = (self.tx.clone(), ctx.clone(), self.export.fmt);
-            let note = format!("{} · {}", RAYS[d.ray], d.store.name());
+            let (tx, ctx) = (self.tx.clone(), ctx.clone());
             spawn(async move {
                 crate::store::export_dir().await;
-                let r = export::shot(&name, w, h, &px, f, note).await;
+                let r = export::shot(&name, w, h, &px).await;
                 let _ = tx.send(Msg::Exported(id, r));
                 ctx.request_repaint();
             });
