@@ -1524,7 +1524,11 @@ mod tests {
         let url = std::env::var("BENCH_STORE").unwrap_or_else(|_| {
             "https://livingobjects.ebi.ac.uk/idr/zarr/v0.5/idr0062A/6001240_labels.zarr".into()
         });
-        let store = Store::Http(url);
+        let store = if url.starts_with('/') {
+            Store::Dir(url.into())
+        } else {
+            Store::Http(url)
+        };
         let img = pollster::block_on(load_image(&store, "")).unwrap();
         // the finest level that would fit a texture, so this runs on any store
         let lvl = (0..img.levels.len())
@@ -1605,6 +1609,26 @@ mod tests {
         ))
         .unwrap();
         println!("plane (cold)      {t_plane}");
+
+        // a 2D view at full resolution: one grain-deep slab, 1024² of level 0
+        {
+            let mut c = cache.lock().unwrap();
+            c.chunks.clear();
+            c.vols.clear();
+        }
+        let d0 = img.dims(0);
+        let slab = Roi {
+            level: 0,
+            t: 0,
+            origin: [d0[0] / 2, d0[1] / 2, d0[2] / 2],
+            size: [1024.min(d0[0]), 1024.min(d0[1]), 8.min(d0[2])],
+            zstep: 1,
+            ch: Chans::first(img.len_of(0, "c")),
+        };
+        let (_, t_slab) =
+            pollster::block_on(load_roi(&store, &img, slab, &locked(&cold.range), &cache, &p))
+                .unwrap();
+        println!("slab L0 1024² (cold) {t_slab}");
     }
 
     /// `t` is pinned by axis *name*, never by position, and it must not leak into the
